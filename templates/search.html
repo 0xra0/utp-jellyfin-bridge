@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ item.name }} — UTP Search</title>
+    <style>
+        :root {
+            --bg: #0f0f0f;
+            --card: #1a1a1a;
+            --accent: #aa3344;
+            --accent-hover: #cc4455;
+            --green: #4a7c4a;
+            --text: #e0e0e0;
+            --text-dim: #888;
+            --border: #333;
+        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: var(--bg);
+            color: var(--text);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            padding: 20px;
+            max-width: 1000px;
+            margin: 0 auto;
+        }
+        .back { color: var(--accent); text-decoration: none; margin-bottom: 15px; display: inline-block; }
+        .header {
+            display: flex;
+            gap: 20px;
+            margin-bottom: 25px;
+            padding-bottom: 20px;
+            border-bottom: 1px solid var(--border);
+        }
+        .header img {
+            width: 120px;
+            aspect-ratio: 2/3;
+            object-fit: cover;
+            border-radius: 8px;
+            background: #222;
+        }
+        .header .no-poster {
+            width: 120px;
+            aspect-ratio: 2/3;
+            background: #222;
+            border-radius: 8px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: var(--text-dim);
+        }
+        .header h1 { color: var(--text); font-size: 1.5em; margin-bottom: 8px; }
+        .header .meta { color: var(--text-dim); font-size: 0.85em; margin-bottom: 8px; }
+        .header .searched { font-size: 0.75em; color: var(--green); }
+        .header .overview { font-size: 0.85em; color: var(--text-dim); margin-top: 10px; line-height: 1.5; max-width: 600px; }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+        }
+        th {
+            text-align: left;
+            padding: 10px 12px;
+            color: var(--text-dim);
+            font-size: 0.75em;
+            text-transform: uppercase;
+            border-bottom: 1px solid var(--border);
+        }
+        td {
+            padding: 12px;
+            border-bottom: 1px solid var(--border);
+            font-size: 0.85em;
+        }
+        tr:hover { background: rgba(170, 51, 68, 0.08); }
+        .name { font-weight: 600; }
+        .badge {
+            display: inline-block;
+            font-size: 0.7em;
+            padding: 2px 7px;
+            border-radius: 3px;
+            margin-right: 4px;
+        }
+        .badge-free { background: var(--green); color: white; }
+        .badge-internal { background: #4a5a8a; color: white; }
+        .badge-res { background: #555; color: white; }
+        .seeders { color: var(--green); font-weight: 600; }
+        .leechers { color: #aa6644; }
+        .download-btn {
+            display: inline-block;
+            background: var(--accent);
+            color: white;
+            padding: 5px 12px;
+            border-radius: 4px;
+            text-decoration: none;
+            font-size: 0.8em;
+        }
+        .download-btn:hover { background: var(--accent-hover); }
+        .details-link { color: var(--text-dim); text-decoration: none; font-size: 0.8em; margin-left: 8px; }
+        .details-link:hover { color: var(--accent); }
+        .no-results { color: var(--text-dim); padding: 30px; text-align: center; font-size: 1.1em; }
+        .count { color: var(--text-dim); margin-bottom: 15px; font-size: 0.85em; }
+    </style>
+</head>
+<body>
+    <a href="/" class="back">← Back to library</a>
+
+    <div class="header">
+        {% if item.poster_url %}
+        <img src="{{ item.poster_url }}" alt="{{ item.name }}">
+        {% else %}
+        <div class="no-poster">No image</div>
+        {% endif %}
+        <div>
+            <h1>{{ item.name }}</h1>
+            {% if item.year %}<div class="meta">{{ item.year }} · {{ item.type }}</div>{% endif %}
+            <div class="searched">Searched by: {{ searched_by }}</div>
+            {% if item.overview %}<div class="overview">{{ item.overview[:300] }}{% if item.overview|length > 300 %}...{% endif %}</div>{% endif %}
+        </div>
+    </div>
+
+    {% if torrents %}
+    <div class="count">{{ torrents|length }} torrent(s) found on utp.to</div>
+    <table>
+        <thead>
+            <tr>
+                <th>Name</th>
+                <th>Category</th>
+                <th>Resolution</th>
+                <th>Size</th>
+                <th>Seeders</th>
+                <th>Leechers</th>
+                <th>Upload date</th>
+                <th>Actions</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for t in torrents %}
+            <tr>
+                <td class="name">
+                    {{ t.name }}
+                    {% if t.freeleech and t.freeleech != '0%' %}<span class="badge badge-free">FL {{ t.freeleech }}</span>{% endif %}
+                    {% if t.internal %}<span class="badge badge-internal">Internal</span>{% endif %}
+                </td>
+                <td>{{ t.category }}</td>
+                <td>{% if t.resolution %}<span class="badge badge-res">{{ t.resolution }}</span>{% endif %}</td>
+                <td>{{ t.size_human }}</td>
+                <td class="seeders">{{ t.seeders }}</td>
+                <td class="leechers">{{ t.leechers }}</td>
+                <td>{{ t.created_at[:10] }}</td>
+                <td>
+                    <a href="{{ t.download_link }}" class="download-btn">⬇ Download</a>
+                    <a href="{{ t.details_link }}" class="details-link" target="_blank">Details ↗</a>
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    {% else %}
+    <div class="no-results">No torrents found on utp.to for this title.</div>
+    {% endif %}
+</body>
+</html>

@@ -1,0 +1,12 @@
+[project]
+name = "utp-jellyfin-bridge"
+version = "1.0.0"
+description = "Bridge between Jellyfin and utp.to (UNIT3D) tracker"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.34.0",
+    "httpx>=0.28.0",
+    "jinja2>=3.1.0",
+    "python-dotenv>=1.0.0",
+]

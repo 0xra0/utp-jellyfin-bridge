@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>UTP ↔ Jellyfin Bridge</title>
+    <style>
+        :root {
+            --bg: #0f0f0f;
+            --card: #1a1a1a;
+            --accent: #aa3344;
+            --accent-hover: #cc4455;
+            --text: #e0e0e0;
+            --text-dim: #888;
+            --border: #333;
+        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: var(--bg);
+            color: var(--text);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            padding: 20px;
+            max-width: 1200px;
+            margin: 0 auto;
+        }
+        h1 { color: var(--accent); margin-bottom: 8px; font-size: 1.8em; }
+        h2 { color: var(--text); margin: 30px 0 15px; font-size: 1.3em; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+        .subtitle { color: var(--text-dim); margin-bottom: 20px; font-size: 0.9em; }
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+            gap: 16px;
+        }
+        .card {
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            overflow: hidden;
+            transition: transform 0.15s, border-color 0.15s;
+            cursor: pointer;
+            text-decoration: none;
+            color: inherit;
+            display: block;
+        }
+        .card:hover {
+            transform: translateY(-3px);
+            border-color: var(--accent);
+        }
+        .card img {
+            width: 100%;
+            aspect-ratio: 2/3;
+            object-fit: cover;
+            background: #222;
+        }
+        .card .info { padding: 10px; }
+        .card .name { font-size: 0.85em; font-weight: 600; line-height: 1.3; }
+        .card .year { font-size: 0.75em; color: var(--text-dim); margin-top: 4px; }
+        .card .badge {
+            display: inline-block;
+            font-size: 0.65em;
+            background: var(--accent);
+            color: white;
+            padding: 2px 6px;
+            border-radius: 3px;
+            margin-top: 6px;
+        }
+        .no-poster {
+            width: 100%;
+            aspect-ratio: 2/3;
+            background: #222;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: var(--text-dim);
+            font-size: 0.8em;
+        }
+        a { color: var(--accent); }
+    </style>
+</head>
+<body>
+    <h1>🎬 UTP ↔ Jellyfin Bridge</h1>
+    <p class="subtitle">Click any movie or show to search utp.to for available torrents</p>
+
+    {% if movies %}
+    <h2>📽️ Movies ({{ movies|length }})</h2>
+    <div class="grid">
+        {% for m in movies %}
+        <a class="card" href="/search/{{ m.id }}">
+            {% if m.poster_url %}
+            <img src="{{ m.poster_url }}" alt="{{ m.name }}" loading="lazy">
+            {% else %}
+            <div class="no-poster">No image</div>
+            {% endif %}
+            <div class="info">
+                <div class="name">{{ m.name }}</div>
+                {% if m.year %}<div class="year">{{ m.year }}</div>{% endif %}
+                {% if m.tmdb_id %}<span class="badge">TMDB</span>{% endif %}
+            </div>
+        </a>
+        {% endfor %}
+    </div>
+    {% endif %}
+
+    {% if series %}
+    <h2>📺 TV Shows ({{ series|length }})</h2>
+    <div class="grid">
+        {% for s in series %}
+        <a class="card" href="/search/{{ s.id }}">
+            {% if s.poster_url %}
+            <img src="{{ s.poster_url }}" alt="{{ s.name }}" loading="lazy">
+            {% else %}
+            <div class="no-poster">No image</div>
+            {% endif %}
+            <div class="info">
+                <div class="name">{{ s.name }}</div>
+                {% if s.year %}<div class="year">{{ s.year }}</div>{% endif %}
+                {% if s.tmdb_id %}<span class="badge">TMDB</span>{% endif %}
+            </div>
+        </a>
+        {% endfor %}
+    </div>
+    {% endif %}
+</body>
+</html>
