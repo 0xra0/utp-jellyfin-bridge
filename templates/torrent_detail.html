@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ torrent.name }} — Torrent Details</title>
+    <style>
+        :root {
+            --bg: #0f0f0f;
+            --card: #1a1a1a;
+            --accent: #aa3344;
+            --accent-hover: #cc4455;
+            --green: #4a7c4a;
+            --blue: #4a5a8a;
+            --text: #e0e0e0;
+            --text-dim: #888;
+            --border: #333;
+        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: var(--bg);
+            color: var(--text);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            padding: 20px;
+            max-width: 1000px;
+            margin: 0 auto;
+        }
+        .back { color: var(--accent); text-decoration: none; margin-bottom: 15px; display: inline-block; }
+        h1 { font-size: 1.4em; margin-bottom: 5px; line-height: 1.3; }
+        .meta-row { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 15px; }
+        .badge {
+            display: inline-block;
+            font-size: 0.75em;
+            padding: 3px 8px;
+            border-radius: 3px;
+        }
+        .badge-res { background: #555; color: white; }
+        .badge-free { background: var(--green); color: white; }
+        .badge-internal { background: var(--blue); color: white; }
+        .badge-hdr { background: #8a4a8a; color: white; }
+        .badge-score { background: var(--accent); color: white; font-weight: 600; }
+        .badge-edition { background: #6a5a3a; color: white; }
+        .section {
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 16px;
+            margin-bottom: 16px;
+        }
+        .section h2 { font-size: 1em; color: var(--text-dim); text-transform: uppercase; margin-bottom: 12px; letter-spacing: 0.5px; }
+        .info-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+            gap: 10px;
+        }
+        .info-item { font-size: 0.85em; }
+        .info-item .label { color: var(--text-dim); font-size: 0.8em; }
+        .info-item .value { color: var(--text); }
+        .actions { display: flex; gap: 10px; margin-bottom: 16px; }
+        .btn {
+            display: inline-block;
+            padding: 8px 16px;
+            border-radius: 5px;
+            text-decoration: none;
+            font-size: 0.85em;
+            font-weight: 600;
+        }
+        .btn-download { background: var(--accent); color: white; }
+        .btn-download:hover { background: var(--accent-hover); }
+        .btn-details { background: #333; color: var(--text); }
+        .btn-details:hover { background: #444; }
+        table { width: 100%; border-collapse: collapse; }
+        th { text-align: left; padding: 8px; color: var(--text-dim); font-size: 0.75em; text-transform: uppercase; border-bottom: 1px solid var(--border); }
+        td { padding: 8px; border-bottom: 1px solid var(--border); font-size: 0.85em; }
+        .screenshots { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; margin-top: 10px; }
+        .screenshots img { width: 100%; border-radius: 4px; border: 1px solid var(--border); }
+        .lang-uk { color: #4a8ac4; font-weight: 600; }
+        .quality-bar { height: 6px; background: #333; border-radius: 3px; margin-top: 4px; }
+        .quality-fill { height: 100%; background: var(--accent); border-radius: 3px; }
+    </style>
+</head>
+<body>
+    <a href="/" class="back">← Back to library</a>
+
+    <h1>{{ torrent.name }}</h1>
+    <div class="meta-row">
+        {% if analysis.resolution %}<span class="badge badge-res">{{ analysis.resolution }}</span>{% endif %}
+        {% if analysis.hdr and analysis.hdr != 'SDR' %}<span class="badge badge-hdr">{{ analysis.hdr }}</span>{% endif %}
+        {% if torrent.is_freeleech %}<span class="badge badge-free">FL {{ torrent.freeleech }}</span>{% endif %}
+        {% if torrent.internal %}<span class="badge badge-internal">Internal</span>{% endif %}
+        {% if analysis.edition %}<span class="badge badge-edition">{{ analysis.edition }}</span>{% endif %}
+        <span class="badge badge-score">Score: {{ analysis.quality_score }}/100</span>
+    </div>
+
+    <div class="actions">
+        <a href="{{ torrent.download_link }}" class="btn btn-download">⬇ Download .torrent</a>
+        <a href="{{ torrent.details_link }}" class="btn btn-details" target="_blank">View on UTOPIA ↗</a>
+    </div>
+
+    <div class="section">
+        <h2>Technical Analysis</h2>
+        <div class="info-grid">
+            <div class="info-item"><div class="label">Resolution</div><div class="value">{{ analysis.resolution or torrent.resolution or '—' }}</div></div>
+            <div class="info-item"><div class="label">Video Codec</div><div class="value">{{ analysis.video_codec or '—' }}</div></div>
+            <div class="info-item"><div class="label">HDR</div><div class="value">{{ analysis.hdr or 'SDR' }}</div></div>
+            <div class="info-item"><div class="label">Source</div><div class="value">{{ analysis.name_source or torrent.type or '—' }}</div></div>
+            <div class="info-item"><div class="label">File Size</div><div class="value">{{ torrent.size_human }}</div></div>
+            <div class="info-item"><div class="label">Overall Bitrate</div><div class="value">{{ analysis.overall_bit_rate or '—' }}</div></div>
+            <div class="info-item"><div class="label">Duration</div><div class="value">{{ analysis.duration or '—' }}</div></div>
+            <div class="info-item"><div class="label">Container</div><div class="value">{{ analysis.container or '—' }}</div></div>
+            <div class="info-item"><div class="label">Quality Score</div><div class="value">{{ analysis.quality_score }}/100</div>
+                <div class="quality-bar"><div class="quality-fill" style="width: {{ analysis.quality_score }}%"></div></div>
+            </div>
+        </div>
+    </div>
+
+    {% if analysis.audio_tracks %}
+    <div class="section">
+        <h2>Audio Tracks ({{ analysis.audio_tracks|length }})</h2>
+        <table>
+            <thead><tr><th>#</th><th>Codec</th><th>Channels</th><th>Language</th><th>Bitrate</th><th>Title</th><th>Default</th></tr></thead>
+            <tbody>
+                {% for t in analysis.audio_tracks %}
+                <tr>
+                    <td>{{ loop.index }}</td>
+                    <td>{{ t.codec }}</td>
+                    <td>{{ t.channels or '—' }}{% if t.channels and t.channels|int > 2 %} (multichannel){% endif %}</td>
+                    <td class="{% if t.language == 'Ukrainian' %}lang-uk{% endif %}">{{ t.language or '—' }}</td>
+                    <td>{{ t.bit_rate or '—' }}</td>
+                    <td>{{ t.title or '—' }}</td>
+                    <td>{{ '✓' if t.default else '' }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+
+    {% if analysis.subtitle_tracks %}
+    <div class="section">
+        <h2>Subtitle Tracks ({{ analysis.subtitle_tracks|length }})</h2>
+        <table>
+            <thead><tr><th>#</th><th>Language</th><th>Format</th><th>Title</th><th>Forced</th></tr></thead>
+            <tbody>
+                {% for t in analysis.subtitle_tracks %}
+                <tr>
+                    <td>{{ loop.index }}</td>
+                    <td class="{% if t.language == 'Ukrainian' %}lang-uk{% endif %}">{{ t.language or '—' }}</td>
+                    <td>{{ t.codec or '—' }}</td>
+                    <td>{{ t.title or '—' }}</td>
+                    <td>{{ '✓' if t.forced else '' }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+
+    {% if images.screenshots %}
+    <div class="section">
+        <h2>Screenshots ({{ images.screenshots|length }})</h2>
+        <div class="screenshots">
+            {% for img in images.screenshots[:12] %}
+            <img src="/img/proxy?url={{ img.full_url or img.url | urlencode }}" alt="Screenshot {{ loop.index }}" loading="lazy">
+            {% endfor %}
+        </div>
+    </div>
+    {% endif %}
+
+    {% if torrent.files %}
+    <div class="section">
+        <h2>Files ({{ torrent.num_file }})</h2>
+        <table>
+            <thead><tr><th>Name</th><th>Size</th></tr></thead>
+            <tbody>
+                {% for f in torrent.files[:20] %}
+                <tr>
+                    <td>{{ f.name }}</td>
+                    <td>{{ f.size }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% if torrent.files|length > 20 %}<p style="color: var(--text-dim); font-size: 0.8em; margin-top: 8px;">Showing 20 of {{ torrent.files|length }} files</p>{% endif %}
+    </div>
+    {% endif %}
+</body>
+</html>

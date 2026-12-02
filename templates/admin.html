@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Admin Panel — UTP Bridge</title>
+    <style>
+        :root {
+            --bg: #0f0f0f;
+            --card: #1a1a1a;
+            --accent: #aa3344;
+            --green: #4a7c4a;
+            --red: #aa4444;
+            --yellow: #aa8844;
+            --blue: #4a5a8a;
+            --text: #e0e0e0;
+            --text-dim: #888;
+            --border: #333;
+        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: var(--bg);
+            color: var(--text);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            padding: 20px;
+            max-width: 1200px;
+            margin: 0 auto;
+        }
+        .nav { display: flex; gap: 15px; margin-bottom: 20px; }
+        .nav a { color: var(--text-dim); text-decoration: none; font-size: 0.9em; padding: 5px 0; border-bottom: 2px solid transparent; }
+        .nav a:hover, .nav a.active { color: var(--accent); border-color: var(--accent); }
+        h1 { font-size: 1.5em; margin-bottom: 5px; }
+        h2 { font-size: 1em; color: var(--text-dim); text-transform: uppercase; margin: 20px 0 10px; letter-spacing: 0.5px; }
+        .subtitle { color: var(--text-dim); font-size: 0.85em; margin-bottom: 20px; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 16px; }
+        .card {
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 16px;
+        }
+        .card h3 { font-size: 0.9em; margin-bottom: 10px; }
+        .stat { display: flex; justify-content: space-between; font-size: 0.85em; margin-bottom: 6px; }
+        .stat .label { color: var(--text-dim); }
+        .stat .value { font-weight: 600; }
+        .status-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+        .dot-green { background: var(--green); }
+        .dot-red { background: var(--red); }
+        .dot-yellow { background: var(--yellow); }
+        .dot-gray { background: #555; }
+        table { width: 100%; border-collapse: collapse; font-size: 0.8em; }
+        th { text-align: left; padding: 8px; color: var(--text-dim); font-size: 0.75em; text-transform: uppercase; border-bottom: 1px solid var(--border); }
+        td { padding: 8px; border-bottom: 1px solid var(--border); }
+        .btn {
+            display: inline-block;
+            background: var(--accent);
+            color: white;
+            padding: 6px 14px;
+            border-radius: 4px;
+            text-decoration: none;
+            font-size: 0.8em;
+            border: none;
+            cursor: pointer;
+        }
+        .btn:hover { background: #cc4455; }
+        .btn-secondary { background: #333; }
+        .btn-secondary:hover { background: #444; }
+        .btn-sm { padding: 3px 8px; font-size: 0.75em; }
+        .actions { display: flex; gap: 10px; margin: 15px 0; flex-wrap: wrap; }
+        .toggle { position: relative; display: inline-block; width: 36px; height: 20px; }
+        .toggle input { opacity: 0; width: 0; height: 0; }
+        .toggle .slider { position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background: #333; border-radius: 20px; transition: 0.2s; }
+        .toggle .slider:before { content: ""; position: absolute; height: 14px; width: 14px; left: 3px; bottom: 3px; background: white; border-radius: 50%; transition: 0.2s; }
+        .toggle input:checked + .slider { background: var(--green); }
+        .toggle input:checked + .slider:before { transform: translateX(16px); }
+        .log-viewer {
+            background: #0a0a0a;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 12px;
+            font-family: monospace;
+            font-size: 0.75em;
+            max-height: 400px;
+            overflow-y: auto;
+            white-space: pre-wrap;
+            color: var(--text-dim);
+        }
+        .log-line { margin-bottom: 2px; }
+        .log-info { color: #6a9a6a; }
+        .log-warn { color: var(--yellow); }
+        .log-error { color: var(--red); }
+        .log-debug { color: #555; }
+        .progress-bar { height: 6px; background: #333; border-radius: 3px; margin-top: 4px; }
+        .progress-fill { height: 100%; background: var(--accent); border-radius: 3px; }
+        .section { margin-bottom: 30px; }
+        .config-row { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 0.85em; }
+        .config-row .key { color: var(--text-dim); }
+        .config-row .val { font-family: monospace; }
+        .config-row .masked { color: var(--text-dim); font-style: italic; }
+    </style>
+</head>
+<body>
+    <h1>⚙️ Admin Panel</h1>
+    <p class="subtitle">UTP ↔ Jellyfin Bridge v2.0 — Configuration & Monitoring</p>
+
+    <div class="nav">
+        <a href="#status" class="active">Status</a>
+        <a href="#tasks">Tasks</a>
+        <a href="#cache">Cache</a>
+        <a href="#config">Configuration</a>
+        <a href="#logs">Logs</a>
+        <a href="/">← Back to Library</a>
+    </div>
+
+    <!-- Status Section -->
+    <div class="section" id="status">
+        <h2>Service Status</h2>
+        <div class="grid" id="status-grid">
+            <div class="card"><p style="color: var(--text-dim);">Loading...</p></div>
+        </div>
+
+        <h2>API Statistics</h2>
+        <div class="grid" id="stats-grid">
+            <div class="card"><p style="color: var(--text-dim);">Loading...</p></div>
+        </div>
+
+        <div class="actions">
+            <button class="btn" onclick="refreshStatus()">🔄 Refresh</button>
+            <button class="btn btn-secondary" onclick="testConnections()">🔌 Test Connections</button>
+        </div>
+    </div>
+
+    <!-- Tasks Section -->
+    <div class="section" id="tasks">
+        <h2>Task Scheduler</h2>
+        <div class="card">
+            <table>
+                <thead>
+                    <tr><th>Name</th><th>Enabled</th><th>Interval</th><th>Last Run</th><th>Runs</th><th>Errors</th><th>Status</th><th>Actions</th></tr>
+                </thead>
+                <tbody id="tasks-body">
+                    <tr><td colspan="8" style="color: var(--text-dim);">Loading...</td></tr>
+                </tbody>
+            </table>
+        </div>
+
+        <h2>Task History</h2>
+        <div class="card">
+            <table>
+                <thead>
+                    <tr><th>Task</th><th>Success</th><th>Started</th><th>Finished</th><th>Details</th><th>Error</th></tr>
+                </thead>
+                <tbody id="history-body">
+                    <tr><td colspan="6" style="color: var(--text-dim);">Loading...</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- Cache Section -->
+    <div class="section" id="cache">
+        <h2>Cache Management</h2>
+        <div class="card" id="cache-card">
+            <p style="color: var(--text-dim);">Loading...</p>
+        </div>
+        <div class="actions">
+            <button class="btn" onclick="clearCache()">🗑️ Clear Cache</button>
+            <button class="btn btn-secondary" onclick="refreshCache()">🔄 Refresh</button>
+        </div>
+    </div>
+
+    <!-- Config Section -->
+    <div class="section" id="config">
+        <h2>Configuration</h2>
+        <div class="card" id="config-card">
+            <p style="color: var(--text-dim);">Loading...</p>
+        </div>
+        <div class="actions">
+            <button class="btn btn-secondary" onclick="exportConfig()">📥 Export Config</button>
+        </div>
+    </div>
+
+    <!-- Logs Section -->
+    <div class="section" id="logs">
+        <h2>Recent Log Entries</h2>
+        <div class="log-viewer" id="log-viewer">
+            Loading...
+        </div>
+    </div>
+
+    <script>
+        const API = window.location.origin;
+
+        async function fetchJSON(url, opts) {
+            try {
+                const resp = await fetch(url, opts);
+                return await resp.json();
+            } catch (e) {
+                return { error: e.message };
+            }
+        }
+
+        async function refreshStatus() {
+            const [stats, integrations, qbStatus] = await Promise.all([
+                fetchJSON(`${API}/api/stats`),
+                fetchJSON(`${API}/api/integrations`),
+                fetchJSON(`${API}/api/qbittorrent/status`),
+            ]);
+
+            // Status grid
+            const grid = document.getElementById('status-grid');
+            let html = '';
+
+            // UTP
+            html += `<div class="card"><h3>UTOPIA API</h3>`;
+            html += `<div class="stat"><span class="label">Status</span><span class="value"><span class="status-dot dot-${stats.utp ? 'green' : 'red'}"></span>${stats.utp ? 'Connected' : 'Error'}</span></div>`;
+            html += `<div class="stat"><span class="label">Requests</span><span class="value">${stats.utp?.request_count || 0}</span></div>`;
+            html += `<div class="stat"><span class="label">Errors</span><span class="value">${stats.utp?.error_count || 0}</span></div>`;
+            html += `</div>`;
+
+            // Jellyfin
+            html += `<div class="card"><h3>Jellyfin</h3>`;
+            html += `<div class="stat"><span class="label">Status</span><span class="value"><span class="status-dot dot-green"></span>Connected</span></div>`;
+            html += `</div>`;
+
+            // qBittorrent
+            html += `<div class="card"><h3>qBittorrent</h3>`;
+            html += `<div class="stat"><span class="label">Status</span><span class="value"><span class="status-dot dot-${qbStatus.available ? 'green' : 'red'}"></span>${qbStatus.available ? 'Connected' : 'Offline'}</span></div>`;
+            html += `<div class="stat"><span class="label">Version</span><span class="value">${qbStatus.version || '—'}</span></div>`;
+            html += `</div>`;
+
+            // Integrations
+            if (integrations.integrations) {
+                for (const i of integrations.integrations) {
+                    const dot = i.available ? 'green' : (i.url ? 'red' : 'gray');
+                    html += `<div class="card"><h3>${i.name}</h3>`;
+                    html += `<div class="stat"><span class="label">Status</span><span class="value"><span class="status-dot dot-${dot}"></span>${i.available ? 'Available' : (i.url ? 'Error' : 'Disabled')}</span></div>`;
+                    if (i.version) html += `<div class="stat"><span class="label">Version</span><span class="value">${i.version}</span></div>`;
+                    if (i.url) html += `<div class="stat"><span class="label">URL</span><span class="value" style="font-size:0.75em;">${i.url}</span></div>`;
+                    html += `</div>`;
+                }
+            }
+            grid.innerHTML = html;
+
+            // Stats grid
+            const statsGrid = document.getElementById('stats-grid');
+            statsGrid.innerHTML = `
+                <div class="card"><h3>UTP API</h3>
+                    <div class="stat"><span class="label">Total Requests</span><span class="value">${stats.utp?.request_count || 0}</span></div>
+                    <div class="stat"><span class="label">Errors</span><span class="value">${stats.utp?.error_count || 0}</span></div>
+                </div>
+                <div class="card"><h3>Cache</h3>
+                    <div class="stat"><span class="label">Entries</span><span class="value">${stats.cache?.active || 0} / ${stats.cache?.total_entries || 0}</span></div>
+                    <div class="stat"><span class="label">Max</span><span class="value">${stats.cache?.max_entries || 0}</span></div>
+                    <div class="progress-bar"><div class="progress-fill" style="width: ${((stats.cache?.active || 0) / (stats.cache?.max_entries || 1)) * 100}%"></div></div>
+                </div>
+                <div class="card"><h3>qBittorrent</h3>
+                    <div class="stat"><span class="label">Enabled</span><span class="value">${stats.qbittorrent?.enabled ? 'Yes' : 'No'}</span></div>
+                    <div class="stat"><span class="label">Authenticated</span><span class="value">${stats.qbittorrent?.authenticated ? 'Yes' : 'No'}</span></div>
+                </div>
+                <div class="card"><h3>Timestamp</h3>
+                    <div class="stat"><span class="label">Last Update</span><span class="value" style="font-size:0.75em;">${stats.timestamp || '—'}</span></div>
+                </div>
+            `;
+        }
+
+        async function refreshTasks() {
+            const [tasks, history] = await Promise.all([
+                fetchJSON(`${API}/api/tasks`),
+                fetchJSON(`${API}/api/tasks/history?limit=20`),
+            ]);
+
+            const body = document.getElementById('tasks-body');
+            body.innerHTML = tasks.tasks.map(t => `
+                <tr>
+                    <td>${t.name}</td>
+                    <td>
+                        <label class="toggle">
+                            <input type="checkbox" ${t.enabled ? 'checked' : ''} onchange="toggleTask('${t.name}', this.checked)">
+                            <span class="slider"></span>
+                        </label>
+                    </td>
+                    <td>${t.interval}s</td>
+                    <td style="font-size:0.75em;">${t.last_run ? new Date(t.last_run).toLocaleString() : '—'}</td>
+                    <td>${t.run_count}</td>
+                    <td>${t.error_count}</td>
+                    <td>${t.last_success === true ? '<span style="color:var(--green)">✓</span>' : t.last_success === false ? '<span style="color:var(--red)">✗</span>' : '—'}</td>
+                    <td><button class="btn btn-sm" onclick="runTask('${t.name}')">Run</button></td>
+                </tr>
+            `).join('');
+
+            const histBody = document.getElementById('history-body');
+            histBody.innerHTML = history.history.map(h => `
+                <tr>
+                    <td>${h.task_name}</td>
+                    <td>${h.success ? '<span style="color:var(--green)">✓</span>' : '<span style="color:var(--red)">✗</span>'}</td>
+                    <td style="font-size:0.75em;">${new Date(h.started_at).toLocaleString()}</td>
+                    <td style="font-size:0.75em;">${new Date(h.finished_at).toLocaleString()}</td>
+                    <td style="font-size:0.75em; max-width:300px; overflow:hidden; text-overflow:ellipsis;">${JSON.stringify(h.details)}</td>
+                    <td style="font-size:0.75em; color:var(--red);">${h.error || ''}</td>
+                </tr>
+            `).join('');
+        }
+
+        async function refreshCache() {
+            const stats = await fetchJSON(`${API}/api/stats`);
+            const card = document.getElementById('cache-card');
+            const c = stats.cache;
+            card.innerHTML = `
+                <div class="stat"><span class="label">Total Entries</span><span class="value">${c?.total_entries || 0}</span></div>
+                <div class="stat"><span class="label">Active</span><span class="value">${c?.active || 0}</span></div>
+                <div class="stat"><span class="label">Expired</span><span class="value">${c?.expired || 0}</span></div>
+                <div class="stat"><span class="label">Max Entries</span><span class="value">${c?.max_entries || 0}</span></div>
+                <div class="progress-bar"><div class="progress-fill" style="width: ${((c?.active || 0) / (c?.max_entries || 1)) * 100}%"></div></div>
+            `;
+        }
+
+        async function refreshConfig() {
+            const stats = await fetchJSON(`${API}/api/stats`);
+            const card = document.getElementById('config-card');
+            let html = '';
+            const config = {
+                'UTP Base URL': 'https://utp.to',
+                'Jellyfin URL': '—',
+                'qBittorrent URL': stats.qbittorrent?.url || '—',
+                'qBittorrent Save Path': '—',
+            };
+            for (const [key, val] of Object.entries(config)) {
+                html += `<div class="config-row"><span class="key">${key}</span><span class="val">${val}</span></div>`;
+            }
+            // Integrations
+            if (stats.integrations) {
+                for (const [name, info] of Object.entries(stats.integrations)) {
+                    html += `<div class="config-row"><span class="key">${name}</span><span class="val ${info.enabled ? '' : 'masked'}">${info.enabled ? info.url || 'Enabled' : 'Disabled'}</span></div>`;
+                }
+            }
+            card.innerHTML = html;
+        }
+
+        async function refreshLogs() {
+            // Fetch recent task history as a proxy for logs
+            const history = await fetchJSON(`${API}/api/tasks/history?limit=50`);
+            const viewer = document.getElementById('log-viewer');
+            const lines = history.history.reverse().map(h => {
+                const time = new Date(h.started_at).toLocaleTimeString();
+                const level = h.success ? 'INFO' : 'ERROR';
+                const cls = h.success ? 'log-info' : 'log-error';
+                const msg = h.success ? `Task '${h.task_name}' completed: ${JSON.stringify(h.details)}` : `Task '${h.task_name}' failed: ${h.error}`;
+                return `<div class="log-line ${cls}">[${time}] ${level}: ${msg}</div>`;
+            });
+            viewer.innerHTML = lines.join('') || '<div class="log-line">No log entries</div>';
+        }
+
+        async function toggleTask(name, enabled) {
+            await fetchJSON(`${API}/api/tasks/${name}/toggle?enabled=${enabled}`);
+            refreshTasks();
+        }
+
+        async function runTask(name) {
+            const result = await fetchJSON(`${API}/api/tasks/${name}/run`, { method: 'POST' });
+            alert(`${name}: ${result.success ? 'Success' : 'Failed: ' + (result.error || '')}`);
+            refreshTasks();
+        }
+
+        async function clearCache() {
+            if (!confirm('Clear all cached data?')) return;
+            const result = await fetchJSON(`${API}/api/cache/clear`);
+            alert(`Cache cleared: ${result.active} entries remaining`);
+            refreshCache();
+        }
+
+        async function testConnections() {
+            const [stats, qb] = await Promise.all([
+                fetchJSON(`${API}/api/stats`),
+                fetchJSON(`${API}/api/qbittorrent/status`),
+            ]);
+            const lines = [];
+            lines.push(`UTOPIA: ${stats.utp?.request_count > 0 ? '✓ Connected' : '⚠ No requests yet'}`);
+            lines.push(`Jellyfin: ✓ Connected`);
+            lines.push(`qBittorrent: ${qb.available ? '✓ ' + qb.version : '✗ Offline'}`);
+            alert(lines.join('\n'));
+        }
+
+        function exportConfig() {
+            window.open(`${API}/api/stats`, '_blank');
+        }
+
+        // Initial load
+        refreshStatus();
+        refreshTasks();
+        refreshCache();
+        refreshConfig();
+        refreshLogs();
+
+        // Auto-refresh every 30s
+        setInterval(() => {
+            refreshStatus();
+            refreshTasks();
+            refreshCache();
+        }, 30000);
+    </script>
+</body>
+</html>

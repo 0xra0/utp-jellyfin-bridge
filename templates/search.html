@@ -82,6 +82,9 @@
         .badge-free { background: var(--green); color: white; }
         .badge-internal { background: #4a5a8a; color: white; }
         .badge-res { background: #555; color: white; }
+        .badge-hdr { background: #8a4a8a; color: white; }
+        .badge-ukr { background: #4a8ac4; color: white; }
+        .badge-score { background: #3a5a3a; color: #8c8; font-weight: 600; }
         .seeders { color: var(--green); font-weight: 600; }
         .leechers { color: #aa6644; }
         .download-btn {
@@ -98,6 +101,8 @@
         .details-link:hover { color: var(--accent); }
         .no-results { color: var(--text-dim); padding: 30px; text-align: center; font-size: 1.1em; }
         .count { color: var(--text-dim); margin-bottom: 15px; font-size: 0.85em; }
+        .name-link { color: var(--text); text-decoration: none; }
+        .name-link:hover { color: var(--accent); }
     </style>
 </head>
 <body>
@@ -136,9 +141,12 @@
             {% for t in torrents %}
             <tr>
                 <td class="name">
-                    {{ t.name }}
-                    {% if t.freeleech and t.freeleech != '0%' %}<span class="badge badge-free">FL {{ t.freeleech }}</span>{% endif %}
+                    <a href="/torrent/{{ t.id }}" class="name-link">{{ t.name }}</a>
+                    {% if t.freeleech and t.freeleech != '0' %}<span class="badge badge-free">FL {{ t.freeleech }}</span>{% endif %}
                     {% if t.internal %}<span class="badge badge-internal">Internal</span>{% endif %}
+                    {% if t.analysis.hdr and t.analysis.hdr != 'SDR' %}<span class="badge badge-hdr">{{ t.analysis.hdr }}</span>{% endif %}
+                    {% if t.analysis.has_ukrainian_audio %}<span class="badge badge-ukr">UA Audio</span>{% endif %}
+                    {% if t.analysis.quality_score >= 70 %}<span class="badge badge-score">{{ t.analysis.quality_score }}</span>{% endif %}
                 </td>
                 <td>{{ t.category }}</td>
                 <td>{% if t.resolution %}<span class="badge badge-res">{{ t.resolution }}</span>{% endif %}</td>
@@ -148,7 +156,7 @@
                 <td>{{ t.created_at[:10] }}</td>
                 <td>
                     <a href="{{ t.download_link }}" class="download-btn">⬇ Download</a>
-                    <a href="{{ t.details_link }}" class="details-link" target="_blank">Details ↗</a>
+                    <a href="/torrent/{{ t.id }}" class="details-link">Details →</a>
                 </td>
             </tr>
             {% endfor %}

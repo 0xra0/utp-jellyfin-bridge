@@ -1,130 +1,176 @@
-# UTP ↔ Jellyfin Bridge
+# UTP ↔ Jellyfin Bridge v2.0
 
-A lightweight bridge between [Jellyfin](https://jellyfin.org) and [utp.to](https://utp.to) (UNIT3D tracker engine) that lets you search for available torrents on utp.to for movies and TV shows in your Jellyfin library.
+A bridge between Jellyfin and the utp.to (UNIT3D) tracker, providing advanced torrent search, release comparison, quality analysis, qBittorrent integration, and automated monitoring.
 
 ## Features
 
-- 🎬 **Library browser** — displays all movies and TV shows from your Jellyfin library with posters
-- 🔍 **TMDB-based search** — searches utp.to by TMDB ID for precise matching
-- 📊 **Torrent details** — shows resolution, size, seeders/leechers, freeleech status, upload date
-- ⬇️ **Download links** — direct download and details page links for each torrent
-- 🌐 **JSON API** — programmatic access for integration with other tools
-- 🎨 **Dark UI** — clean, Jellyfin-inspired dark theme
+### Core
+- **Jellyfin library browser** — view all movies and series with TMDB/IMDB/TVDB IDs
+- **UTOPIA torrent search** — search by TMDB ID, IMDB ID, TVDB ID, or name
+- **Release comparison table** — side-by-side comparison of all available releases
+- **Quality scoring** — automatic 0-100 quality score based on resolution, codec, HDR, audio, source
+- **MediaInfo parser** — extracts resolution, codec, HDR, audio codecs, languages, editions from release names
+- **Ukrainian audio/subtitle detection** — flags releases with Ukrainian audio or subs
 
-## How it works
+### Search & Filtering
+- Filter by resolution, video codec, source, HDR format, edition
+- Filter by Ukrainian/English audio, multichannel, freeleech, internal
+- Filter by min seeders, size range
+- Sort by quality score, seeders, size, date, resolution, freeleech
+- Duplicate detection — groups identical releases under different names
+- Best release selection — intelligent pick based on quality + seeders + freeleech
 
-1. Reads your Jellyfin library via the Jellyfin API (fetches all movies and series with their TMDB/IMDB IDs)
-2. When you click a movie or show, searches utp.to using the UNIT3D `/api/torrents/filter?tmdbId=` endpoint
-3. Displays all matching torrents in a table with download links
+### Integrations
+- **qBittorrent** — add torrents directly via WebUI API, monitor downloads
+- **Radarr** — movie management (optional)
+- **Sonarr** — TV series management (optional)
+- **Prowlarr** — indexer search (optional)
+- **Seerr** — request management (optional)
+- **Bazarr** — subtitle management (optional)
+- **ntfy** — push notifications (optional)
 
-## Setup
+### Automation
+- **Library refresh** — periodically syncs Jellyfin library cache
+- **New release detection** — monitors for new releases matching your library
+- **Quality monitoring** — checks if better versions are available
+- **Notifications** — alerts for new releases, 4K, Ukrainian audio
+- All automation is **disabled by default** — must be explicitly enabled
+
+### Admin Panel
+- Service status monitoring (UTOPIA, Jellyfin, qBittorrent, all integrations)
+- Task scheduler with enable/disable and manual run
+- Task execution history with details and errors
+- Cache management with clear function
+- Configuration viewer
+- Log viewer
+
+## Quick Start
 
 ### Prerequisites
-
-- [Jellyfin](https://jellyfin.org) server running and accessible
-- A utp.to account with an API key (generate one at: Profile → Settings → API Key)
-- Python 3.12+ and [uv](https://docs.astral.sh/uv/)
+- Python 3.12+
+- Jellyfin server
+- utp.to account with API token
+- qBittorrent with WebUI enabled
 
 ### Installation
 
 ```bash
-git clone https://github.com/0xra0/utp-jellyfin-bridge.git
+# Clone
+git clone <repo-url>
 cd utp-jellyfin-bridge
+
+# Install dependencies
 uv sync
-```
 
-### Configuration
-
-Copy the example env file and fill in your credentials:
-
-```bash
+# Configure
 cp .env.example .env
-```
+# Edit .env with your settings
 
-Edit `.env`:
-
-```ini
-# utp.to API token (get from: Profile → Settings → API Key)
-UTP_API_TOKEN=your_utp_api_token_here
-UTP_BASE_URL=https://utp.to
-
-# Jellyfin connection
-JELLYFIN_URL=http://127.0.0.1:8096
-JELLYFIN_USERNAME=your_jellyfin_user
-JELLYFIN_PASSWORD=your_jellyfin_password
-
-# Bridge server
-BRIDGE_HOST=0.0.0.0
-BRIDGE_PORT=8504
-```
-
-### Running
-
-```bash
+# Run
 uv run uvicorn server:app --host 0.0.0.0 --port 8504
 ```
 
-Open `http://localhost:8504` in your browser.
-
-### Running as a service (runit/void linux)
-
-Create `/etc/sv/utp-bridge/run`:
+### Docker
 
 ```bash
-#!/usr/bin/zsh
-setopt errexit
-cd /path/to/utp-jellyfin-bridge
-exec chpst -u youruser:youruser env \
-    HOME=/home/youruser \
-    PATH=/usr/bin:/bin \
-    uv run --no-sync --env-file .env \
-    uvicorn server:app --host 0.0.0.0 --port 8504
+docker compose up -d
 ```
 
-## API endpoints
+### qBittorrent Setup
 
-| Endpoint | Description |
-|---|---|
-| `GET /` | Library browser (HTML) |
-| `GET /search/{jellyfin_item_id}` | Search utp.to for a specific library item (HTML) |
-| `GET /api/search/{tmdb_id}` | Search utp.to by TMDB ID (JSON) |
-| `GET /api/user` | Get utp.to user info (JSON) |
-| `GET /health` | Health check |
-
-### JSON API example
+The bridge expects qBittorrent WebUI to be accessible. If running qBittorrent in a container:
 
 ```bash
-curl http://localhost:8504/api/search/335984
+kiri run -d --name qbittorrent \
+  -e WEBUI_PORT=8082 \
+  -p 8082:8082 \
+  -p 60956:60956 \
+  -v /mnt/sata/containers/qbittorrent/config:/config \
+  -v /mnt/data:/data \
+  linuxserver/qbittorrent:latest
 ```
 
-```json
-{
-  "tmdb_id": 335984,
-  "count": 7,
-  "torrents": [
-    {
-      "id": "40264",
-      "name": "Blade Runner 2049 2017 CORE WEB-DL 2160p HDR-UTOPIA",
-      "category": "Movies",
-      "resolution": "2160p",
-      "size": 96560072223,
-      "size_human": "89.9 GiB",
-      "seeders": 2,
-      "leechers": 0,
-      "freeleech": "100%",
-      "download_link": "https://utp.to/torrent/download/40264.xxx",
-      "details_link": "https://utp.to/torrents/40264"
-    }
-  ]
-}
+Set the WebUI credentials in `.env`:
+```
+QBITTORRENT_URL=http://127.0.0.1:8082
+QBITTORRENT_USERNAME=admin
+QBITTORRENT_PASSWORD=adminadmin
+QBITTORRENT_SAVE_PATH=/data/Movies
 ```
 
-## Tech stack
+## Configuration
 
-- **[FastAPI](https://fastapi.tiangolo.com)** — async web framework
-- **[httpx](https://www.python-httpx.org)** — async HTTP client
-- **[Jinja2](https://jinja.palletsprojects.com)** — HTML templates
-- **[uv](https://docs.astral.sh/uv/)** — Python package manager
+All configuration is via environment variables (`.env` file):
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `UTP_API_TOKEN` | — | utp.to API token (required) |
+| `UTP_BASE_URL` | `https://utp.to` | UTOPIA base URL |
+| `JELLYFIN_URL` | — | Jellyfin server URL (required) |
+| `JELLYFIN_USERNAME` | — | Jellyfin username (required) |
+| `JELLYFIN_PASSWORD` | — | Jellyfin password (required) |
+| `BRIDGE_PORT` | `8504` | Bridge server port |
+| `QBITTORRENT_URL` | `http://127.0.0.1:8082` | qBittorrent WebUI URL |
+| `QBITTORRENT_USERNAME` | `admin` | qBittorrent WebUI username |
+| `QBITTORRENT_PASSWORD` | `adminadmin` | qBittorrent WebUI password |
+| `QBITTORRENT_SAVE_PATH` | `/data/Movies` | Default download path |
+| `AUTO_SEARCH_ENABLED` | `false` | Enable new release detection |
+| `AUTO_SEARCH_INTERVAL` | `3600` | Search interval (seconds) |
+| `AUTO_NOTIFY_ENABLED` | `false` | Enable notifications |
+| `AUTO_4K_NOTIFY` | `false` | Notify on 4K releases |
+| `AUTO_UKRAINIAN_NOTIFY` | `false` | Notify on Ukrainian audio |
+| `REFRESH_INTERVAL` | `1800` | Library refresh interval |
+
+Optional integrations (`RADARR_URL`, `RADARR_API_KEY`, `SONARR_*`, `PROWLARR_*`, `SEERR_*`, `BAZARR_*`, `NTFY_*`) are disabled when empty.
+
+## API Endpoints
+
+### Library
+- `GET /` — Library browser (HTML)
+- `GET /admin` — Admin panel (HTML)
+- `GET /compare/{tmdb_id}` — Release comparison table (HTML)
+- `GET /torrent/{id}` — Torrent details (HTML)
+
+### Search
+- `GET /api/search?tmdb_id=...` — Basic search
+- `GET /api/advanced-search?tmdb_id=...&resolution=2160p&...` — Advanced search with filters
+- `GET /api/compare/{tmdb_id}` — Comparison data (JSON)
+- `GET /api/best/{tmdb_id}` — Best release for a movie/show
+
+### qBittorrent
+- `GET /api/qbittorrent/status` — Connection status
+- `GET /api/qbittorrent/torrents` — List torrents
+- `POST /api/qbittorrent/download?torrent_id=...` — Add torrent to qBittorrent
+
+### Integrations
+- `GET /api/integrations` — All integration statuses
+- `GET /api/integrations/radarr/movies` — Radarr movies
+- `POST /api/integrations/radarr/add?tmdb_id=...` — Add to Radarr
+- `GET /api/integrations/sonarr/series` — Sonarr series
+- `POST /api/integrations/sonarr/add?tvdb_id=...` — Add to Sonarr
+- `GET /api/integrations/prowlarr/search?query=...` — Prowlarr search
+- `GET /api/integrations/seerr/requests` — Seerr requests
+- `GET /api/integrations/bazarr/missing` — Missing subtitles
+- `POST /api/notify?title=...&message=...` — Send notification
+
+### Tasks & Admin
+- `GET /api/tasks` — List scheduled tasks
+- `GET /api/tasks/history` — Task execution history
+- `POST /api/tasks/{name}/run` — Manually run a task
+- `POST /api/tasks/{name}/toggle?enabled=true` — Enable/disable task
+- `GET /api/stats` — API statistics
+- `POST /api/cache/clear` — Clear cache
+
+## Testing
+
+```bash
+uv sync --extra dev
+uv run pytest tests/ -v
+```
+
+## Architecture
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed design documentation.
 
 ## License
 
