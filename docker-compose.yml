@@ -1,5 +1,3 @@
-version: "3.9"
-
 services:
   utp-bridge:
     build: .
@@ -7,7 +5,9 @@ services:
     restart: unless-stopped
     env_file: .env
     ports:
-      - "${BRIDGE_PORT:-8504}:8504"
+      - "${BRIDGE_PORT:-8504}:${BRIDGE_PORT:-8504}"
+    volumes:
+      - utp-bridge-state:/data/utp-bridge-state
     networks:
       - media-net
     depends_on:
@@ -23,8 +23,8 @@ services:
       - TZ=Europe/Kyiv
       - WEBUI_PORT=8082
     volumes:
-      - /mnt/sata/containers/qbittorrent/config:/config
-      - /mnt/data:/data
+      - qbittorrent-config:/config
+      - media-data:/data
     ports:
       - "8082:8082"
       - "60956:60956"
@@ -35,3 +35,8 @@ services:
 networks:
   media-net:
     driver: bridge
+
+volumes:
+  utp-bridge-state:
+  qbittorrent-config:
+  media-data:

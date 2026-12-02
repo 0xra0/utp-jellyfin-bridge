@@ -10,7 +10,8 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request, Query
+from fastapi import FastAPI, Request, Query, Depends, HTTPException, Security
+from fastapi.security import APIKeyHeader
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
@@ -48,6 +49,14 @@ QB_USER = os.getenv("QBITTORRENT_USERNAME", "admin")
 QB_PASS = os.getenv("QBITTORRENT_PASSWORD", "adminadmin")
 QB_SAVE_PATH = os.getenv("QBITTORRENT_SAVE_PATH", "/data/Movies")
 
+# Admin API key — if set, admin/mutation endpoints require it
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "")
+
+# CORS (if needed for external dashboards)
+CORS_ORIGINS = [
+    o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()
+]
+
 # --- Globals ---
 utp: UtpClient | None = None
 jf: JellyfinClient | None = None
@@ -63,6 +72,14 @@ automation: AutomationTasks | None = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global utp, jf, cache, images, search_engine, qb, integrations, scheduler, automation
+
+    # Validate required configuration
+    if not UTP_TOKEN:
+        logger.error("UTP_API_TOKEN is not set — the bridge cannot function without it")
+        raise RuntimeError("UTP_API_TOKEN is required")
+    if not JF_URL or not JF_USER:
+        logger.warning("Jellyfin credentials not configured — library features will be unavailable")
+
     cache = CacheManager()
     await cache.start()
     utp = UtpClient(UTP_TOKEN, UTP_BASE, cache=cache)
@@ -113,13 +130,45 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="UTP ↔ Jellyfin Bridge", version="2.0.0", lifespan=lifespan)
 templates = Jinja2Templates(directory="templates")
 
+# Optional CORS
+if CORS_ORIGINS:
+    from fastapi.middleware.cors import CORSMiddleware
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ORIGINS,
+        allow_methods=["GET", "POST"],
+        allow_headers=["*"],
+    )
+
+# API key header for admin endpoints
+_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+def require_admin(api_key: str = Security(_api_key_header)):
+    """Dependency that enforces admin API key on mutation endpoints.
+
+    If ADMIN_API_KEY is not configured, the endpoint is unprotected
+    (suitable for local-only deployments).  When it is set, requests
+    must include ``X-API-Key: <key>``.
+    """
+    if ADMIN_API_KEY and api_key != ADMIN_API_KEY:
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    return True
+
 
 # --- Web UI ---
 
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
     """Show library items with links to search utp.to."""
-    items = await jf.get_library_items()
+    try:
+        items = await jf.get_library_items()
+    except Exception as e:
+        logger.error("Failed to load library: %s", e)
+        return HTMLResponse(
+            f"<p style='color:#aa4444'>Failed to load Jellyfin library: {e}</p>",
+            status_code=502,
+        )
     movies = [i for i in items if i.type == "Movie"]
     series = [i for i in items if i.type == "Series"]
     return templates.TemplateResponse(
@@ -142,31 +191,44 @@ async def search_for_item(request: Request, item_id: str):
 
     torrents: list = []
     searched_by = ""
+    error_msg = ""
 
-    if item.tmdb_id:
-        tmdb_type = "tv" if item.type == "Series" else "movie"
-        torrents = await utp.search_by_tmdb(int(item.tmdb_id), tmdb_type)
-        searched_by = f"TMDB ID {item.tmdb_id}"
-    elif item.imdb_id:
-        torrents = await utp.search_by_imdb(item.imdb_id)
-        searched_by = f"IMDb ID {item.imdb_id}"
-    elif item.tvdb_id:
-        torrents = await utp.search_by_tvdb(item.tvdb_id)
-        searched_by = f"TVDB ID {item.tvdb_id}"
-    else:
-        torrents = await utp.search_by_name(item.name)
-        searched_by = f"name: '{item.name}'"
+    try:
+        if item.tmdb_id:
+            tmdb_type = "tv" if item.type == "Series" else "movie"
+            torrents = await utp.search_by_tmdb(int(item.tmdb_id), tmdb_type)
+            searched_by = f"TMDB ID {item.tmdb_id}"
+        elif item.imdb_id:
+            torrents = await utp.search_by_imdb(item.imdb_id)
+            searched_by = f"IMDb ID {item.imdb_id}"
+        elif item.tvdb_id:
+            torrents = await utp.search_by_tvdb(item.tvdb_id)
+            searched_by = f"TVDB ID {item.tvdb_id}"
+        else:
+            torrents = await utp.search_by_name(item.name)
+            searched_by = f"name: '{item.name}'"
+    except Exception as e:
+        logger.error("Search failed for item %s: %s", item_id, e)
+        error_msg = str(e)
 
     return templates.TemplateResponse(
         request, "search.html",
-        {"item": item, "torrents": torrents, "searched_by": searched_by},
+        {"item": item, "torrents": torrents, "searched_by": searched_by,
+         "error": error_msg},
     )
 
 
 @app.get("/torrent/{torrent_id}", response_class=HTMLResponse)
 async def torrent_detail(request: Request, torrent_id: str):
     """Show detailed torrent info with MediaInfo analysis."""
-    torrent = await utp.get_torrent(torrent_id)
+    try:
+        torrent = await utp.get_torrent(torrent_id)
+    except Exception as e:
+        logger.error("Failed to fetch torrent %s: %s", torrent_id, e)
+        return HTMLResponse(
+            f"<p style='color:#aa4444'>Failed to fetch torrent: {e}</p>",
+            status_code=502,
+        )
     if not torrent:
         return HTMLResponse("<p>Torrent not found</p>", status_code=404)
     analysis = torrent.analysis
@@ -191,7 +253,11 @@ async def api_search(
     direction: str = Query("desc"),
 ):
     """JSON API: search utp.to by TMDB ID."""
-    torrents = await utp.search_by_tmdb(tmdb_id, tmdb_type)
+    try:
+        torrents = await utp.search_by_tmdb(tmdb_id, tmdb_type)
+    except Exception as e:
+        logger.error("API search failed for tmdb %s: %s", tmdb_id, e)
+        return JSONResponse({"error": str(e)}, status_code=502)
     if sort:
         # Client-side sort since API sort may not work for all fields
         reverse = direction == "desc"
@@ -414,7 +480,14 @@ async def api_advanced_search(
 @app.get("/compare/{tmdb_id}", response_class=HTMLResponse)
 async def compare_page(request: Request, tmdb_id: int, tmdb_type: str = Query("movie")):
     """Web UI: release comparison table for a movie/show."""
-    torrents = await utp.search_by_tmdb(tmdb_id, tmdb_type)
+    try:
+        torrents = await utp.search_by_tmdb(tmdb_id, tmdb_type)
+    except Exception as e:
+        logger.error("Compare page failed for tmdb %s: %s", tmdb_id, e)
+        return HTMLResponse(
+            f"<p style='color:#aa4444'>Failed to search: {e}</p>",
+            status_code=502,
+        )
     comparison = search_engine.build_comparison(torrents)
     best = search_engine.get_best_release(torrents)
     duplicates = search_engine.detect_duplicates(torrents)
@@ -498,6 +571,7 @@ async def api_qb_download(
     save_path: str | None = Query(None),
     category: str = Query("utp-bridge"),
     paused: bool = Query(False),
+    _admin=Depends(require_admin),
 ):
     """Download a torrent from utp.to via qBittorrent.
 
@@ -555,7 +629,7 @@ async def api_radarr_movies():
 
 
 @app.post("/api/integrations/radarr/add")
-async def api_radarr_add(tmdb_id: int = Query(...)):
+async def api_radarr_add(tmdb_id: int = Query(...), _admin=Depends(require_admin)):
     """Add a movie to Radarr by TMDB ID."""
     if not integrations.radarr.enabled:
         return JSONResponse({"error": "Radarr not configured"}, status_code=503)
@@ -573,7 +647,7 @@ async def api_sonarr_series():
 
 
 @app.post("/api/integrations/sonarr/add")
-async def api_sonarr_add(tvdb_id: int = Query(...)):
+async def api_sonarr_add(tvdb_id: int = Query(...), _admin=Depends(require_admin)):
     """Add a series to Sonarr by TVDB ID."""
     if not integrations.sonarr.enabled:
         return JSONResponse({"error": "Sonarr not configured"}, status_code=503)
@@ -613,6 +687,7 @@ async def api_notify(
     title: str = Query(...),
     message: str = Query(...),
     priority: str = Query("default"),
+    _admin=Depends(require_admin),
 ):
     """Send a notification via ntfy."""
     if not integrations.ntfy.enabled:
@@ -636,7 +711,7 @@ async def api_tasks_history(limit: int = Query(20, ge=1, le=100)):
 
 
 @app.post("/api/tasks/{name}/run")
-async def api_task_run(name: str):
+async def api_task_run(name: str, _admin=Depends(require_admin)):
     """Manually trigger a task."""
     result = await scheduler.run_now(name)
     if result is None:
@@ -652,20 +727,14 @@ async def api_task_run(name: str):
 
 
 @app.post("/api/tasks/{name}/toggle")
-async def api_task_toggle(name: str, enabled: bool = Query(...)):
+async def api_task_toggle(
+    name: str, enabled: bool = Query(...), _admin=Depends(require_admin)
+):
     """Enable or disable a task."""
     task = scheduler.get_task(name)
     if not task:
         return JSONResponse({"error": "Task not found"}, status_code=404)
-    scheduler.set_enabled(name, enabled)
-    # Restart the scheduler to pick up the change
-    if enabled and name not in scheduler._runners:
-        scheduler._runners[name] = asyncio.create_task(
-            scheduler._run_loop(task)
-        )
-    elif not enabled and name in scheduler._runners:
-        scheduler._runners[name].cancel()
-        del scheduler._runners[name]
+    await scheduler.toggle_task(name, enabled)
     return JSONResponse({"name": name, "enabled": enabled})
 
 
@@ -694,6 +763,7 @@ async def api_stats():
     return JSONResponse(
         {
             "utp": utp.stats(),
+            "jellyfin": jf.stats(),
             "cache": cache.stats(),
             "qbittorrent": qb.stats(),
             "integrations": integrations.status_summary(),
@@ -703,17 +773,10 @@ async def api_stats():
 
 
 @app.post("/api/cache/clear")
-async def api_cache_clear():
+async def api_cache_clear(_admin=Depends(require_admin)):
     """Clear all cached data."""
     await cache.clear()
     return JSONResponse({"success": True, "active": cache.stats()["active"]})
-
-
-@app.get("/api/cache/clear")
-async def api_cache_clear():
-    """Clear all cached data."""
-    cache.invalidate()
-    return {"status": "cleared", "stats": cache.stats()}
 
 
 if __name__ == "__main__":

@@ -1,126 +1,169 @@
-# Phase 1: Architecture Analysis & Extension Roadmap
+# UTP ↔ Jellyfin Bridge v2.0.0 — Architecture
 
-## Current State (v1.0.0)
+## Overview
 
-### Files
+The bridge connects a Jellyfin media server to the utp.to (UNIT3D) torrent tracker, providing search, comparison, quality analysis, qBittorrent download management, optional *arr integrations, and automated monitoring.
+
+## System Architecture
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                     FastAPI Server                        │
+│                      (server.py)                          │
+│                                                           │
+│  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐ │
+│  │ Web UI   │  │ JSON API │  │ Admin API│  │ Image    │ │
+│  │ (Jinja2) │  │          │  │ (auth)   │  │ Proxy    │ │
+│  └──────────┘  └──────────┘  └──────────┘  └──────────┘ │
+│       │              │              │              │      │
+│  ┌────┴──────────────┴──────────────┴──────────────┴───┐ │
+│  │              Core Services Layer                     │ │
+│  │                                                       │ │
+│  │  ┌─────────┐ ┌─────────┐ ┌─────────┐ ┌───────────┐  │ │
+│  │  │UtpClient│ │JfClient │ │QBClient │ │ImageProv  │  │ │
+│  │  └─────────┘ └─────────┘ └─────────┘ └───────────┘  │ │
+│  │  ┌─────────────┐ ┌──────────────┐ ┌──────────────┐  │ │
+│  │  │TorrentSearch│ │TaskScheduler │ │Integrations  │  │ │
+│  │  └─────────────┘ └──────────────┘ └──────────────┘  │ │
+│  │  ┌──────────────────┐ ┌─────────────┐               │ │
+│  │  │MediaInfoParser   │ │CacheManager │               │ │
+│  │  └──────────────────┘ └─────────────┘               │ │
+│  │  ┌──────────────────┐                                │ │
+│  │  │AutomationTasks   │                                │ │
+│  │  └──────────────────┘                                │ │
+│  └───────────────────────────────────────────────────────┘ │
+└─────────────────────────────────────────────────────────┘
+         │              │              │
+    ┌────┴────┐   ┌─────┴────┐  ┌─────┴─────┐
+    │ utp.to  │   │ Jellyfin │  │qBittorrent│
+    │  API    │   │   API    │  │  WebUI    │
+    └─────────┘   └──────────┘  └───────────┘
+```
+
+## Module Inventory
+
 | File | Lines | Responsibility |
 |---|---|---|
-| `server.py` | 120 | FastAPI app, routes, lifespan, env loading |
-| `utp_client.py` | 116 | UTOPIA API client, Torrent dataclass |
-| `jellyfin_client.py` | 140 | Jellyfin API client, MediaItem dataclass |
-| `templates/index.html` | 125 | Library browser (movies + series grid) |
-| `templates/search.html` | 162 | Torrent search results table |
-| `pyproject.toml` | 12 | Dependencies: fastapi, uvicorn, httpx, jinja2, python-dotenv |
+| `server.py` | ~750 | FastAPI app, routes, lifespan, env config, admin auth, CORS |
+| `utp_client.py` | ~390 | UTOPIA API client, Torrent dataclass, retry logic, caching |
+| `jellyfin_client.py` | ~285 | Jellyfin API client, MediaItem dataclass, token re-auth |
+| `qbittorrent_client.py` | ~245 | qBittorrent WebUI client, session management |
+| `torrent_search.py` | ~295 | Advanced search, filtering, sorting, comparison, duplicates |
+| `media_info_parser.py` | ~465 | MediaInfo text + release name parser, quality scoring |
+| `image_provider.py` | ~235 | SSRF-protected image proxy, TMDB poster upgrade, BBCode extraction |
+| `cache_manager.py` | ~115 | In-memory TTL cache with LRU eviction and background cleanup |
+| `task_scheduler.py` | ~195 | Async background task scheduler with history |
+| `automation.py` | ~285 | Release detection, quality monitoring, notifications, state persistence |
+| `integration_manager.py` | ~320 | Radarr, Sonarr, Prowlarr, Seerr, Bazarr, ntfy integrations |
 
-### Working Features
-1. ✅ Jellyfin auth (username/password → AccessToken)
-2. ✅ Library browsing (paginated, movies + tvshows views)
-3. ✅ TMDB-based torrent search on utp.to
-4. ✅ Name-based fallback search
-5. ✅ Torrent display: name, category, resolution, size, seeders/leechers, freeleech, internal
-6. ✅ Download + details links
-7. ✅ JSON API (`/api/search/{tmdb_id}`, `/api/user`)
-8. ✅ Health check
+## Data Flow
 
-### UTOPIA API (UNIT3D) — Verified Endpoints
+### Search Flow
+1. User requests `/search/{item_id}` or `/api/search`
+2. Jellyfin client fetches item metadata (cached)
+3. UTP client searches by TMDB/IMDb/TVDB ID or name (cached)
+4. TorrentSearch applies client-side filters and sorting
+5. MediaInfoParser lazily analyzes each torrent's release name + MediaInfo
+6. Results rendered as HTML or JSON
+
+### Download Flow
+1. User clicks download on a torrent
+2. `POST /api/qbittorrent/download?torrent_id=...` (requires admin key if set)
+3. UTP client fetches torrent details to get `download_link`
+4. qBittorrent client adds torrent by URL to specified save path
+5. qBittorrent handles the actual download
+
+### Automation Flow
+1. TaskScheduler runs registered tasks on intervals
+2. `refresh_library` (enabled by default) — refreshes Jellyfin library cache
+3. `detect_new_releases` (disabled by default) — searches UTP for each library item, compares against persisted seen-release state, notifies on new releases
+4. `check_library_quality` (disabled by default) — checks if 4K/HDR upgrades are available
+5. State persisted to `STATE_DIR/seen_releases.json` — survives restarts
+
+## Caching Strategy
+
+| Cache Key Pattern | TTL | Purpose |
+|---|---|---|
+| `utp:search:*` | 5 min | Torrent search results |
+| `utp:torrent:*` | 10 min | Single torrent details |
+| `utp:user` | 1 min | User account info |
+| `utp:latest:*` | 5 min | Latest torrents |
+| `jf:library:*` | 10 min | Jellyfin library items |
+| `jf:item:*` | 1 hour | Single Jellyfin item |
+| `img:*` | 24 hours | Proxied images |
+
+Cache is in-memory (OrderedDict) with LRU eviction at 1000 entries and background cleanup every 5 minutes.
+
+## Security Architecture
+
+### SSRF Protection
+The image proxy (`/img/proxy`) validates URLs against a hostname allowlist before fetching. Default allowed hosts: `image.tmdb.org`, `img.utp.pm`, `img.utp.to`. Extensible via `IMAGE_PROXY_ALLOWED_HOSTS` env var. Non-image content types are rejected.
+
+### Admin API Authentication
+When `ADMIN_API_KEY` is set, mutation endpoints require `X-API-Key` header:
+- qBittorrent download
+- Task run/toggle
+- Cache clear
+- Notifications
+- Radarr/Sonarr add
+
+When unset, endpoints are unprotected (local deployment mode).
+
+### Credential Handling
+- All credentials loaded from environment variables
+- No credentials hardcoded in source (defaults are clearly marked as defaults)
+- No secrets exposed in API responses or logs
+- `.dockerignore` excludes `.env` from container image
+
+## UTOPIA API (UNIT3D)
+
+### Endpoints Used
 
 | Endpoint | Method | Params | Returns |
 |---|---|---|---|
-| `/api/user` | GET | `api_token` | username, group, uploaded, downloaded, ratio, buffer, seeding, leeching, seedbonus, hit_and_runs |
-| `/api/torrents/filter` | GET | `api_token`, `tmdbId`/`imdbId`/`tvdbId`/`name`, `sort`, `direction`, `page`, `perPage`, `freeleech`, `internal` | Paginated torrent list with `data`, `links`, `meta` |
+| `/api/user` | GET | `api_token` | User account info |
+| `/api/torrents/filter` | GET | `api_token`, `tmdbId`/`imdbId`/`tvdbId`/`name`, `sort`, `direction`, `page`, `perPage`, `freeleech`, `internal` | Paginated torrent list |
 | `/api/torrents/{id}` | GET | `api_token` | Single torrent with full attributes |
 | `/api/torrents` | GET | `api_token`, `perPage` | Latest torrents |
 
-### Torrent Attributes (verified from API)
-- `name`, `release_year`, `category`, `type`, `resolution`
-- `size`, `num_file`, `files[]` (id, name, size)
-- `seeders`, `leechers`, `times_completed`
-- `freeleech` (string: "0%", "100%", etc.), `double_upload`, `refundable`
-- `internal`, `featured`, `personal_release`
-- `uploader`, `created_at`
-- `tmdb_id`, `imdb_id`, `tvdb_id`, `mal_id`, `igdb_id`
-- `download_link`, `details_link`, `magnet_link` (usually null)
-- `media_info` (full MediaInfo text, ~11K chars), `bd_info` (usually null)
-- `description` (BBCode with `[img]` and `[url]` tags, screenshot URLs from img.utp.pm)
-- `meta.poster` (TMDB image URL, w92 size), `meta.genres`
-- `category_id`, `type_id`, `resolution_id`
+### Retry Logic
+- HTTP 429, 500, 502, 503, 504: retried with exponential backoff (max 3 attempts)
+- HTTP 404: returned as None (for single torrent) or raised (for search)
+- Network errors: retried with exponential backoff
+- Other HTTP errors: raised immediately
 
-### Key API Findings
-1. **Search by TMDB, IMDb, TVDB all work** — verified with real queries
-2. **Sorting works**: `sort=created_at&direction=desc`, `sort=size&direction=desc`
-3. **Filtering works**: `freeleech=1`, `internal=1`
-4. **Pagination works**: `page` + `perPage` (default 25)
-5. **MediaInfo is raw text** — needs parsing for structured codec/audio/HDR data
-6. **Description has BBCode** — contains screenshot URLs (img.utp.pm), not metadata images
-7. **Poster is TMDB-sourced** — only w92 size in API, but URL pattern allows upgrading to original
-8. **No dedicated metadata/image API** — UTOPIA provides poster via TMDB proxy and screenshots in description
-9. **magnet_link is usually null** — download_link provides .torrent file
-10. **No categories/types/resolutions list endpoints** — these return 404
+## Docker Deployment
 
-### Technical Debt
-1. **No caching** — every page load hits both Jellyfin and UTOPIA APIs
-2. **No error handling** — API failures crash the page
-3. **No retry logic** — transient failures not handled
-4. **No rate limiting** — could get banned by UTOPIA
-5. **Global mutable state** — `utp` and `jf` are module-level globals
-6. **No config validation** — missing env vars cause runtime errors
-7. **IMDb search not implemented** — falls back to name search instead of using `imdbId` param
-8. **No pagination in search results** — limited to first 25 results
-9. **No structured MediaInfo parsing** — raw text not analyzed
-10. **No logging** — only print statements
-11. **No tests** — zero test coverage
-12. **Secrets in .env** — works but no encryption at rest
+- Multi-stage build: builder (uv sync) → runtime (python:3.12-slim)
+- Non-root user (`appuser`, UID 1000)
+- `tini` as init process for proper signal handling
+- Graceful shutdown with 10s timeout
+- Health check on `/health`
+- Named volumes for state persistence and qBittorrent config
+- `.dockerignore` excludes `.env`, `.venv`, tests, and docs from image
 
-### Environment
-- **OS**: Void Linux (runit init system)
-- **Container runtime**: kiri (Docker-compatible, socket at /run/kiri/docker.sock)
-- **qBittorrent**: Running as host process (GUI mode), BT port 60956, **WebUI not enabled**
-- **Jellyfin**: Running in kiri container, accessible at 127.0.0.1:8096, v10.11.11
-- **Media paths**: /mnt/data/Movies, /mnt/data/TV Shows
-- **Python**: 3.12+, uv package manager
+## Testing
 
----
+151 tests across 8 test files, all using mocks for external services:
 
-## Extension Roadmap
+| Test File | Coverage |
+|---|---|
+| `test_utp_client.py` | API failures, retries, caching, parsing, stats |
+| `test_jellyfin_client.py` | Auth, 401 re-auth, item parsing, library fetch |
+| `test_qbittorrent_client.py` | Login, 403 re-login, add torrents, failures |
+| `test_image_provider.py` | SSRF protection, image extraction, poster upgrade |
+| `test_integration_manager.py` | All integrations, failures, disabled state |
+| `test_automation.py` | Release detection, state persistence, quality check |
+| `test_torrent_search.py` | Filtering, sorting, comparison, duplicates |
+| `test_media_info_parser.py` | Resolution, codec, HDR, audio, language, scoring |
+| `test_cache_manager.py` | TTL, eviction, stats, clear |
+| `test_task_scheduler.py` | Register, run, history, enable/disable |
 
-### Phase 2: Metadata & Images
-- Extend `Torrent` dataclass with `media_info`, `description`, `files`, `magnet_link`
-- Implement MediaInfo parser (codec, HDR, audio tracks, languages from raw text)
-- Implement BBCode parser for description screenshots
-- Image Provider: TMDB poster URL upgrade (w92→original), description screenshots
-- Cache Manager: TTL-based cache for search results, metadata, images
-- Note: UTOPIA does NOT provide localized/alternative posters — only single TMDB poster per torrent
+## Known Limitations
 
-### Phase 3: Advanced Search
-- Add `search_by_imdb()`, `search_by_tvdb()` to UtpClient
-- Add filter params: `categories`, `resolutions`, `types`, `freeleech`, `internal`
-- Add sorting: seeders, size, created_at
-- Add pagination support
-- Release quality analyzer (parse MediaInfo + release name)
-- Comparison table view
-
-### Phase 4: Integrations
-- qBittorrent: enable WebUI, implement client (submit torrents, monitor downloads)
-- Radarr/Sonarr: API clients for movie/show management
-- Prowlarr: Torznab-compatible endpoint
-- Seerr, Bazarr: optional integrations
-
-### Phase 5: Automation
-- Task scheduler (asyncio-based)
-- New release detection
-- Notification system (ntfy)
-- Automatic image updates
-
-### Phase 6: Admin Panel
-- Settings UI
-- Service status monitoring
-- Log viewer
-- Cache management
-- Task queue
-
-### Phase 7: Optimization
-- Performance tuning
-- Security hardening
-- Test suite
-- Documentation
-- Docker/kiri deployment
+- UTOPIA API provides only a single TMDB poster per torrent (w92 size, upgradeable to original)
+- `magnet_link` is usually null — downloads use `.torrent` files
+- No categories/types/resolutions list endpoints in UTOPIA API
+- Quality scoring is heuristic-based and may not match subjective quality assessments
+- Release detection state is file-based (JSON) — not suitable for multi-instance deployments without shared storage
+- No built-in rate limiting (relies on UTOPIA API's own rate limits + caching)

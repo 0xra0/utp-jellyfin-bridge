@@ -133,10 +133,42 @@ def get_torrent_images(torrent) -> dict[str, list[TorrentImage]]:
 
 
 class ImageProvider:
-    """Proxies and caches images from external sources."""
+    """Proxies and caches images from external sources.
 
-    def __init__(self, cache=None, timeout: float = 15.0):
+    Only allows image URLs from a configurable allowlist of hostnames
+    to prevent SSRF attacks.  The allowlist defaults to the common
+    image hosts used by UTOPIA/TMDB and can be extended via the
+    ``IMAGE_PROXY_ALLOWED_HOSTS`` environment variable (comma-separated).
+    """
+
+    # Default allowed image hosts
+    _DEFAULT_ALLOWED_HOSTS = {
+        "image.tmdb.org",
+        "img.utp.pm",
+        "img.utp.to",
+    }
+
+    # Content types we will proxy
+    _ALLOWED_CONTENT_TYPES = {
+        "image/jpeg", "image/png", "image/webp",
+        "image/gif", "image/svg+xml",
+    }
+
+    def __init__(
+        self,
+        cache=None,
+        timeout: float = 15.0,
+        allowed_hosts: set[str] | None = None,
+    ):
         self.cache = cache
+        # Merge default hosts with any user-configured extras
+        import os
+        extra = os.getenv("IMAGE_PROXY_ALLOWED_HOSTS", "")
+        self._allowed_hosts = set(self._DEFAULT_ALLOWED_HOSTS)
+        if extra:
+            self._allowed_hosts.update(
+                h.strip().lower() for h in extra.split(",") if h.strip()
+            )
         self._client = httpx.AsyncClient(
             timeout=timeout,
             follow_redirects=True,
@@ -146,8 +178,38 @@ class ImageProvider:
     async def close(self):
         await self._client.aclose()
 
+    def _is_url_allowed(self, url: str) -> bool:
+        """Validate that a URL is safe to proxy.
+
+        - Must be http or https
+        - Hostname must be in the allowlist
+        """
+        try:
+            parsed = httpx.URL(url)
+        except Exception:
+            return False
+
+        if parsed.scheme not in ("http", "https"):
+            return False
+
+        host = (parsed.host or "").lower()
+        if not host:
+            return False
+
+        if host not in self._allowed_hosts:
+            logger.warning("Image proxy rejected unallowed host: %s", host)
+            return False
+
+        return True
+
     async def fetch_image(self, url: str) -> tuple[bytes, str] | None:
-        """Fetch image bytes. Returns (data, content_type) or None."""
+        """Fetch image bytes. Returns (data, content_type) or None.
+
+        Validates the URL against the SSRF allowlist before fetching.
+        """
+        if not self._is_url_allowed(url):
+            return None
+
         cache_key = f"img:{url}"
         if self.cache:
             cached = self.cache.get(cache_key)
@@ -157,7 +219,11 @@ class ImageProvider:
             resp = await self._client.get(url)
             resp.raise_for_status()
             data = resp.content
-            ct = resp.headers.get("content-type", "image/jpeg")
+            ct = resp.headers.get("content-type", "image/jpeg").split(";")[0].strip()
+            # Verify the response is actually an image
+            if ct not in self._ALLOWED_CONTENT_TYPES:
+                logger.warning("Image proxy rejected content-type %s for %s", ct, url)
+                return None
             if self.cache:
                 self.cache.set(cache_key, (data, ct), "image")
             return data, ct

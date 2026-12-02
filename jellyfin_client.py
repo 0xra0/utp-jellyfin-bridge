@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import httpx
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -47,7 +48,13 @@ class JellyfinClient:
         self.cache = cache
         self._token: str | None = None
         self._user_id: str | None = None
-        self._client = httpx.AsyncClient(base_url=self.url, timeout=timeout)
+        self._client = httpx.AsyncClient(
+            base_url=self.url, timeout=timeout,
+            limits=httpx.Limits(
+                max_connections=10,
+                max_keepalive_connections=3,
+            ),
+        )
         self.request_count = 0
         self.error_count = 0
 
@@ -59,6 +66,7 @@ class JellyfinClient:
             'MediaBrowser Client="UTP Bridge", Device="Server", '
             'DeviceId="utp-bridge-2", Version="2.0"'
         )
+        self.request_count += 1
         resp = await self._client.post(
             "/Users/AuthenticateByName",
             headers={
@@ -91,6 +99,7 @@ class JellyfinClient:
         try:
             return await self._fetch_library_items(item_type)
         except httpx.HTTPStatusError as e:
+            self.error_count += 1
             if e.response.status_code == 401:
                 # Token expired, re-authenticate and retry
                 logger.info("Jellyfin token expired, re-authenticating")
@@ -106,6 +115,7 @@ class JellyfinClient:
         if not self._user_id:
             await self.authenticate()
 
+        self.request_count += 1
         resp = await self._client.get(
             f"/Users/{self._user_id}/Views",
             headers=self._auth_headers(),
@@ -276,4 +286,5 @@ class JellyfinClient:
         return {
             "request_count": self.request_count,
             "error_count": self.error_count,
+            "authenticated": self._token is not None,
         }

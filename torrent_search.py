@@ -4,9 +4,7 @@ Advanced torrent search, filtering, sorting, and comparison.
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import dataclass
-from typing import Any
 
 from utp_client import UtpClient, Torrent
 from media_info_parser import MediaAnalysis
@@ -123,12 +121,12 @@ class TorrentSearch:
             if f.source and a.name_source and a.name_source.upper() != f.source.upper():
                 continue
             if f.hdr:
-                if f.hdr.upper() == "SDR" and a.hdr != "SDR":
-                    continue
-                elif f.hdr.upper() not in a.hdr.upper() and a.hdr != "SDR":
-                    # Match partial: "HDR10" matches "HDR10+"
-                    if f.hdr.upper() not in a.hdr.upper():
+                if f.hdr.upper() == "SDR":
+                    if a.hdr != "SDR":
                         continue
+                elif f.hdr.upper() not in a.hdr.upper():
+                    # Match partial: "HDR10" matches "HDR10+"
+                    continue
             if f.has_ukrainian_audio is True and not a.has_ukrainian_audio:
                 continue
             if f.has_ukrainian_audio is False and a.has_ukrainian_audio:

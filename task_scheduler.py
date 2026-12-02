@@ -69,6 +69,28 @@ class TaskScheduler:
             self._tasks[name].enabled = enabled
             logger.info("Task '%s' %s", name, "enabled" if enabled else "disabled")
 
+    async def toggle_task(self, name: str, enabled: bool) -> bool:
+        """Enable or disable a task and manage its runner.
+
+        Returns True if the task was found, False otherwise.
+        """
+        task = self._tasks.get(name)
+        if not task:
+            return False
+        task.enabled = enabled
+        logger.info("Task '%s' %s", name, "enabled" if enabled else "disabled")
+
+        if enabled and name not in self._runners and self._running:
+            self._runners[name] = asyncio.create_task(self._run_loop(task))
+        elif not enabled and name in self._runners:
+            self._runners[name].cancel()
+            try:
+                await self._runners[name]
+            except asyncio.CancelledError:
+                pass
+            del self._runners[name]
+        return True
+
     def get_task(self, name: str) -> TaskDefinition | None:
         return self._tasks.get(name)
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import httpx
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 from media_info_parser import MediaAnalysis, parse_media_info
@@ -165,6 +166,11 @@ class UtpClient:
             base_url=self.base_url,
             headers={"Accept": "application/json"},
             timeout=timeout,
+            limits=httpx.Limits(
+                max_connections=20,
+                max_keepalive_connections=5,
+                keepalive_expiry=30,
+            ),
         )
         # Stats
         self.request_count = 0
@@ -182,6 +188,7 @@ class UtpClient:
         for attempt in range(self.max_retries):
             try:
                 self.request_count += 1
+                self.last_request_at = datetime.now(timezone.utc).isoformat()
                 resp = await self._client.get(path, params=p)
                 resp.raise_for_status()
                 return resp.json()

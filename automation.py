@@ -6,9 +6,11 @@ automatic actions via environment variables or the admin panel.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 from datetime import datetime, timezone
+from pathlib import Path
 
 from task_scheduler import TaskResult
 from utp_client import UtpClient
@@ -27,6 +29,10 @@ AUTO_DOWNLOAD_ENABLED = os.getenv("AUTO_DOWNLOAD_ENABLED", "false").lower() == "
 AUTO_4K_NOTIFY = os.getenv("AUTO_4K_NOTIFY", "false").lower() == "true"
 AUTO_UKRAINIAN_NOTIFY = os.getenv("AUTO_UKRAINIAN_NOTIFY", "false").lower() == "true"
 REFRESH_INTERVAL = int(os.getenv("REFRESH_INTERVAL", "1800"))  # 30 min
+
+# State persistence directory
+STATE_DIR = Path(os.getenv("STATE_DIR", "/data/utp-bridge-state"))
+STATE_FILE = STATE_DIR / "seen_releases.json"
 
 
 class AutomationTasks:
@@ -47,6 +53,31 @@ class AutomationTasks:
         self.integrations = integrations
         # Track seen releases to detect new ones
         self._seen_releases: dict[str, set[str]] = {}  # tmdb_id -> set of torrent IDs
+        self._load_state()
+
+    def _load_state(self):
+        """Load seen releases state from disk."""
+        try:
+            if STATE_FILE.exists():
+                data = json.loads(STATE_FILE.read_text())
+                self._seen_releases = {
+                    k: set(v) for k, v in data.items()
+                }
+                logger.info("Loaded %d seen-release entries from %s",
+                            len(self._seen_releases), STATE_FILE)
+        except Exception as e:
+            logger.warning("Failed to load release state: %s", e)
+
+    def _save_state(self):
+        """Persist seen releases state to disk."""
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            data = {
+                k: sorted(v) for k, v in self._seen_releases.items()
+            }
+            STATE_FILE.write_text(json.dumps(data))
+        except Exception as e:
+            logger.warning("Failed to save release state: %s", e)
 
     async def refresh_library(self) -> TaskResult:
         """Refresh Jellyfin library cache and check for new items."""
@@ -129,6 +160,8 @@ class AutomationTasks:
                         "Error checking releases for %s: %s", item.name, e
                     )
                     errors += 1
+
+            self._save_state()
 
             return TaskResult(
                 task_name="detect_new_releases",

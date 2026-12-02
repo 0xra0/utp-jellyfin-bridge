@@ -64,7 +64,11 @@ class QBittorrentClient:
         self.username = username
         self.password = password
         self._client = httpx.AsyncClient(
-            base_url=self.url, timeout=timeout
+            base_url=self.url, timeout=timeout,
+            limits=httpx.Limits(
+                max_connections=10,
+                max_keepalive_connections=3,
+            ),
         )
         self._sid: str | None = None
         self.enabled = True
