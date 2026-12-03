@@ -47,7 +47,7 @@ _SEASON_TAG_RE = re.compile(
 )
 _SEASON_RANGE_RE = re.compile(
     r"\bs\d{1,2}\s*[-–]\s*s\d{1,2}\b|"
-    r"\bseasons?\s*\d{1,2}\s*[-–]\s*\d{1,2}\b",
+    r"\bseasons?[ ._\-]*\d{1,2}\s*[-–]\s*(?:s[ ._\-]*)?\d{1,2}\b",
     re.IGNORECASE,
 )
 _COMPLETE_SERIES_RE = re.compile(
@@ -263,26 +263,28 @@ class AutomationTasks:
                     if not torrents:
                         continue
 
-                    best = self.search.get_best_release(torrents)
-                    if not best:
-                        continue
-
-                    a = best.analysis
-
                     # Movies use their own MediaStreams. Series must use
                     # episode streams: the Series container is not a video
                     # file and may carry unrelated or absent MediaStreams.
                     if item.type == "Series":
-                        # Release coverage must be established before any
-                        # comparison: an episode release can never represent
-                        # an upgrade for a whole series.
-                        coverage = self._release_coverage(best)
-                        if coverage != "series":
+                        # Filter by coverage BEFORE choosing the best release:
+                        # a high-scoring episode or season pack must never
+                        # displace an eligible complete-series candidate.
+                        candidates = [
+                            t for t in torrents
+                            if self._release_coverage(t) == "series"
+                        ]
+                        if not candidates:
                             limitations.append(
-                                f"{item.name}: release covers {coverage}, not a complete series; "
-                                "skipping series-wide upgrade claim"
+                                f"{item.name}: no confirmed complete-series release "
+                                "among search results; skipping series-wide upgrade claim"
                             )
                             continue
+
+                        best = self.search.get_best_release(candidates)
+                        if not best:
+                            continue
+                        a = best.analysis
 
                         episodes = await self.jf.get_episodes(item.id)
                         if not episodes:
@@ -323,6 +325,12 @@ class AutomationTasks:
                         )
                         current_quality = episode_qualities[0]
                     else:
+                        # Movies keep the original comparison: best release from
+                        # all results, using the item's own MediaStreams.
+                        best = self.search.get_best_release(torrents)
+                        if not best:
+                            continue
+                        a = best.analysis
                         current_quality = self._infer_item_quality(item)
                         is_upgrade = self._is_quality_upgrade(current_quality, a)
 
@@ -435,23 +443,25 @@ class AutomationTasks:
 
     @staticmethod
     def _release_coverage(torrent) -> str:
-        """Classify a release as a complete series, a season, or an episode.
+        """Classify how much of a series a release covers.
 
-        Only explicit metadata is trusted. A name without a recognisable
-        season/episode marker is 'unknown' and must not be used to claim a
-        series-wide improvement.
+        Categories: 'series' (explicit complete/full series), 'season_range',
+        'season', 'episode', and 'unknown'. Only an unambiguous complete-series
+        marker establishes 'series'; a range of seasons never does. Ambiguous
+        names stay 'unknown' rather than producing an unsupported upgrade claim.
         """
         name = str(getattr(torrent, "name", "") or "")
         if not name:
             return "unknown"
-        if _EPISODE_TAG_RE.search(name):
-            # Even within a pack, an episode tag means the release is scoped
-            # to an episode unless a complete-series marker is also present.
-            if _COMPLETE_SERIES_RE.search(name):
-                return "series"
-            return "episode"
-        if _COMPLETE_SERIES_RE.search(name) or _SEASON_RANGE_RE.search(name):
+        # An explicit complete-series marker is the only way to establish
+        # series-wide coverage, and it takes precedence over episode/season tags.
+        series = _COMPLETE_SERIES_RE.search(name) is not None
+        if series:
             return "series"
+        if _EPISODE_TAG_RE.search(name):
+            return "episode"
+        if _SEASON_RANGE_RE.search(name):
+            return "season_range"
         if _SEASON_TAG_RE.search(name):
             return "season"
         return "unknown"

@@ -167,6 +167,6 @@ Session-authenticated state-changing requests (including logout) require an exac
 - `magnet_link` is usually null — downloads use `.torrent` files
 - No categories/types/resolutions list endpoints in UTOPIA API
 - Quality scoring is heuristic-based and may not match subjective quality assessments
-- Series-wide upgrade claims require release metadata that explicitly identifies a complete series; season/episode releases are not extrapolated to the whole series
+- Series-wide upgrade claims require release metadata that explicitly identifies a complete series; season ranges, individual seasons, and episodes are not extrapolated to the whole series
 - Release detection state is file-based (JSON) — not suitable for multi-instance deployments without shared storage
 - Login attempts are rate-limited per client; other APIs rely on UTOPIA rate limits + caching

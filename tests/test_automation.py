@@ -413,16 +413,23 @@ class TestSeriesEpisodeQuality:
     def _prepare(self, automation, episodes, best=None):
         automation.jf.get_library_items = AsyncMock(return_value=[self._series()])
         automation.jf.get_episodes = AsyncMock(return_value=episodes)
-        automation.utp.search_by_tmdb = AsyncMock(return_value=[_make_torrent()])
+        automation.utp.search_by_tmdb = AsyncMock(
+            return_value=[self._series_torrent()]
+        )
         automation.search.get_best_release = MagicMock(
             return_value=best or self._make_best_torrent("2160p")
         )
 
-    def _make_best_torrent(self, resolution, hdr="SDR", name="Series.Complete.S01-S03.2160p"):
+    def _make_best_torrent(self, resolution, hdr="SDR", name="Series.Complete.Series.2160p"):
         t = _make_torrent(resolution=resolution, name=name)
         t.analysis.resolution = resolution
         t.analysis.hdr = hdr
         return t
+
+    @staticmethod
+    def _series_torrent(resolution="1080p", name="Series.Complete.Series.2160p"):
+        """A search result with explicit complete-series coverage."""
+        return _make_torrent(resolution=resolution, name=name)
 
     def _series(self, tmdb_id="77", name="Test Series"):
         item = MagicMock()
@@ -457,12 +464,12 @@ class TestSeriesEpisodeQuality:
         ])
         # A whole-series claim requires a release that actually covers the
         # series; an episode-only release must never qualify.
-        automation.utp.search_by_tmdb = AsyncMock(return_value=[_make_torrent(
-            resolution="1080p"
-        )])
+        automation.utp.search_by_tmdb = AsyncMock(return_value=[
+            self._series_torrent(resolution="1080p")
+        ])
         automation.search.get_best_release = MagicMock(
             return_value=self._make_best_torrent(
-                resolution="2160p", name="Series.Complete.S01-S03.2160p"
+                resolution="2160p", name="Series.Complete.Series.2160p"
             )
         )
         result = await automation.check_library_quality()
@@ -476,7 +483,9 @@ class TestSeriesEpisodeQuality:
             self._episode(1920, 1080, "SDR"),
             self._episode(3840, 2160, "HDR10"),
         ])
-        automation.utp.search_by_tmdb = AsyncMock(return_value=[_make_torrent()])
+        automation.utp.search_by_tmdb = AsyncMock(
+            return_value=[self._series_torrent()]
+        )
         automation.search.get_best_release = MagicMock(
             return_value=self._make_best_torrent(resolution="2160p")
         )
@@ -488,7 +497,9 @@ class TestSeriesEpisodeQuality:
         automation.jf.get_episodes = AsyncMock(return_value=[
             self._episode(1920, 1080, "HDR10")
         ])
-        automation.utp.search_by_tmdb = AsyncMock(return_value=[_make_torrent()])
+        automation.utp.search_by_tmdb = AsyncMock(
+            return_value=[self._series_torrent()]
+        )
         best = self._make_best_torrent(resolution="1080p")
         best.analysis.hdr = "HDR10"
         automation.search.get_best_release = MagicMock(return_value=best)
@@ -498,7 +509,9 @@ class TestSeriesEpisodeQuality:
     async def test_missing_episode_streams_no_false_upgrade(self, automation):
         automation.jf.get_library_items = AsyncMock(return_value=[self._series()])
         automation.jf.get_episodes = AsyncMock(return_value=[self._episode(has_streams=False)])
-        automation.utp.search_by_tmdb = AsyncMock(return_value=[_make_torrent()])
+        automation.utp.search_by_tmdb = AsyncMock(
+            return_value=[self._series_torrent()]
+        )
         automation.search.get_best_release = MagicMock(
             return_value=self._make_best_torrent(resolution="2160p")
         )
@@ -508,7 +521,9 @@ class TestSeriesEpisodeQuality:
     async def test_missing_episodes_reports_limitation(self, automation):
         automation.jf.get_library_items = AsyncMock(return_value=[self._series()])
         automation.jf.get_episodes = AsyncMock(return_value=[])
-        automation.utp.search_by_tmdb = AsyncMock(return_value=[_make_torrent()])
+        automation.utp.search_by_tmdb = AsyncMock(
+            return_value=[self._series_torrent()]
+        )
         automation.search.get_best_release = MagicMock(
             return_value=self._make_best_torrent("2160p")
         )
@@ -522,7 +537,9 @@ class TestSeriesEpisodeQuality:
         automation.jf.get_episodes = AsyncMock(side_effect=[
             Exception("Jellyfin down"), [self._episode()],
         ])
-        automation.utp.search_by_tmdb = AsyncMock(return_value=[_make_torrent()])
+        automation.utp.search_by_tmdb = AsyncMock(
+            return_value=[self._series_torrent()]
+        )
         automation.search.get_best_release = MagicMock(
             return_value=self._make_best_torrent("2160p")
         )
@@ -537,7 +554,9 @@ class TestSeriesEpisodeQuality:
         automation.jf.get_episodes = AsyncMock(return_value=[
             self._episode(1920, 1080), self._episode(3840, 2160),
         ])
-        automation.utp.search_by_tmdb = AsyncMock(return_value=[_make_torrent()])
+        automation.utp.search_by_tmdb = AsyncMock(
+            return_value=[self._series_torrent()]
+        )
         automation.search.get_best_release = MagicMock(
             return_value=self._make_best_torrent("2160p")
         )
@@ -637,7 +656,7 @@ class TestSeriesCoverage:
         series.media_streams = []
         automation.jf.get_library_items = AsyncMock(return_value=[series])
         automation.jf.get_episodes = AsyncMock(return_value=episodes)
-        automation.utp.search_by_tmdb = AsyncMock(return_value=[_make_torrent()])
+        automation.utp.search_by_tmdb = AsyncMock(return_value=[_make_torrent(name=release_name)])
         best = _make_torrent(name=release_name)
         best.analysis.resolution = "2160p"
         best.analysis.hdr = "SDR"
@@ -655,7 +674,7 @@ class TestSeriesCoverage:
 
     async def test_all_episodes_have_valid_metadata(self, automation):
         self._prepare(automation, [self._episode(), self._episode()],
-                      "Series.Complete.S01-S03.2160p")
+                      "Series.Complete.Series.2160p")
         result = await automation.check_library_quality()
         assert result.details["episodes_checked"] == 2
         assert result.details["episodes_with_metadata"] == 2
@@ -663,7 +682,7 @@ class TestSeriesCoverage:
 
     async def test_one_episode_missing_mediastreams(self, automation):
         self._prepare(automation, [self._episode(), self._episode(streams=False)],
-                      "Series.Complete.S01-S03.2160p")
+                      "Series.Complete.Series.2160p")
         result = await automation.check_library_quality()
         assert result.details["episodes_checked"] == 2
         assert result.details["episodes_with_metadata"] == 1
@@ -672,14 +691,14 @@ class TestSeriesCoverage:
 
     async def test_one_episode_unknown_hdr(self, automation):
         self._prepare(automation, [self._episode(), self._episode(hdr="")],
-                      "Series.Complete.S01-S03.2160p")
+                      "Series.Complete.Series.2160p")
         result = await automation.check_library_quality()
         assert result.details["potential_upgrades"] == 0
         assert result.details["episodes_with_metadata"] == 1
 
     async def test_multiple_resolutions_no_unsupported_claim(self, automation):
         self._prepare(automation, [self._episode(), self._episode(3840, 2160, "HDR10")],
-                      "Series.Complete.S01-S03.2160p")
+                      "Series.Complete.Series.2160p")
         result = await automation.check_library_quality()
         assert result.details["potential_upgrades"] == 0
         assert result.details["episodes_with_metadata"] == 2
@@ -689,30 +708,170 @@ class TestSeriesCoverage:
                       "Series.S01E03.2160p")
         result = await automation.check_library_quality()
         assert result.details["potential_upgrades"] == 0
-        assert any("covers episode" in x for x in result.details["limitations"])
+        assert any("no confirmed complete-series release" in x
+                   for x in result.details["limitations"])
 
     async def test_season_release_not_series_upgrade(self, automation):
         self._prepare(automation, [self._episode()], "Series.S02.2160p")
         result = await automation.check_library_quality()
         assert result.details["potential_upgrades"] == 0
-        assert any("covers season" in x for x in result.details["limitations"])
+        assert any("no confirmed complete-series release" in x
+                   for x in result.details["limitations"])
 
     async def test_unknown_coverage_reports_limitation(self, automation):
         self._prepare(automation, [self._episode()], "Release.2024.2160p")
         result = await automation.check_library_quality()
         assert result.details["potential_upgrades"] == 0
-        assert any("covers unknown" in x for x in result.details["limitations"])
+        assert any("no confirmed complete-series release" in x
+                   for x in result.details["limitations"])
 
     async def test_empty_episode_list_reports_limitation(self, automation):
-        self._prepare(automation, [], "Series.Complete.S01-S03.2160p")
+        self._prepare(automation, [], "Series.Complete.Series.2160p")
         result = await automation.check_library_quality()
         assert result.details["potential_upgrades"] == 0
         assert result.details["episodes_unavailable"] == 1
 
     async def test_jellyfin_api_failure_reports_error(self, automation):
-        self._prepare(automation, [self._episode()], "Series.Complete.S01-S03.2160p")
+        self._prepare(automation, [self._episode()], "Series.Complete.Series.2160p")
         automation.jf.get_episodes = AsyncMock(side_effect=Exception("Jellyfin down"))
         result = await automation.check_library_quality()
         assert result.details["errors"] == 1
         assert result.details["execution_status"] == "total_failure"
         assert result.error is not None
+
+
+class TestReleaseCoverageClassification:
+    """Coverage categories must be established from explicit markers only."""
+
+    @staticmethod
+    def _coverage(name):
+        from automation import AutomationTasks
+        return AutomationTasks._release_coverage(_make_torrent(name=name))
+
+    def test_complete_series_recognized(self):
+        assert self._coverage("Show.Complete.Series.2160p") == "series"
+
+    def test_full_series_recognized(self):
+        assert self._coverage("Show.Full.Series.1080p") == "series"
+
+    def test_s_season_range_is_season_range(self):
+        assert self._coverage("Show.S01-S03.2160p") == "season_range"
+
+    def test_seasons_word_range_is_season_range(self):
+        assert self._coverage("Show.Seasons.1-3.2160p") == "season_range"
+
+    def test_episode_marker_is_episode(self):
+        assert self._coverage("Show.S01E03.2160p") == "episode"
+
+    def test_single_season_is_season(self):
+        assert self._coverage("Show.S02.2160p") == "season"
+
+    def test_ambiguous_name_is_unknown(self):
+        assert self._coverage("Release.2024.2160p") == "unknown"
+
+    def test_episode_marker_does_not_imply_complete_series(self):
+        # An episode tag must never be promoted to series coverage without
+        # an unambiguous complete-series marker.
+        assert self._coverage("Show.S01E03.2160p") == "episode"
+        assert self._coverage("Show.Episode.3.2160p") == "episode"
+        assert self._coverage("Show.1x03.2160p") == "episode"
+
+    def test_season_range_with_complete_marker_is_series(self):
+        assert self._coverage("Show.S01-S03.Complete.Series.1080p") == "series"
+
+    def test_complete_alone_is_not_a_series_marker(self):
+        # "Complete" without "Series"/"Full Series" must not upgrade a
+        # season range to whole-series coverage.
+        assert self._coverage("Show.Complete.S01-S03.2160p") == "season_range"
+
+
+class TestSeriesCandidateSelection:
+    """Only complete-series releases may enter whole-series best selection."""
+
+    @staticmethod
+    def _series(name="Show"):
+        item = MagicMock()
+        item.tmdb_id = "77"
+        item.name = name
+        item.type = "Series"
+        item.path = "/series/Show"
+        item.media_streams = []
+        return item
+
+    @staticmethod
+    def _torrent(name, resolution="1080p", quality_score=70, seeders=1):
+        t = _make_torrent(name=name, resolution=resolution, seeders=seeders)
+        t.analysis.quality_score = quality_score
+        t.analysis.resolution = resolution
+        t.analysis.hdr = "SDR"
+        return t
+
+    def _prepare(self, automation, torrents):
+        automation.jf.get_library_items = AsyncMock(return_value=[self._series()])
+        automation.jf.get_episodes = AsyncMock(return_value=[{
+            "Id": "ep", "Name": "Ep", "Type": "Episode",
+            "MediaStreams": [{
+                "Type": "Video", "Width": 1920, "Height": 1080,
+                "VideoRangeType": "SDR",
+            }],
+        }])
+        automation.utp.search_by_tmdb = AsyncMock(return_value=torrents)
+        # Record exactly what the automation layer passes to the selector.
+        automation.search.get_best_release = MagicMock(
+            side_effect=lambda candidates: candidates[0] if candidates else None
+        )
+        return automation.search.get_best_release
+
+    async def test_episode_does_not_override_complete_series(self, automation):
+        episode = self._torrent("Show.S01E03.2160p", "2160p", quality_score=100)
+        series = self._torrent("Show.Complete.Series.2160p", "2160p", quality_score=70)
+        selector = self._prepare(automation, [episode, series])
+        result = await automation.check_library_quality()
+        assert selector.call_args.args[0] == [series]
+        assert result.details["potential_upgrades"] == 1
+        assert result.details["upgrades"][0]["best_available"] == series.name
+
+    async def test_season_pack_not_selected_as_series_upgrade(self, automation):
+        season = self._torrent("Show.S01.2160p", "2160p", quality_score=100)
+        season_range = self._torrent("Show.S01-S03.2160p", "2160p", quality_score=95)
+        selector = self._prepare(automation, [season, season_range])
+        result = await automation.check_library_quality()
+        assert selector.call_count == 0
+        assert result.details["potential_upgrades"] == 0
+        assert any("no confirmed complete-series release" in x
+                   for x in result.details["limitations"])
+
+    async def test_best_eligible_release_wins_over_ineligible(self, automation):
+        episode = self._torrent("Show.S01E03.2160p", "2160p", quality_score=100, seeders=999)
+        lower = self._torrent("Show.Complete.Series.720p", "720p", quality_score=50)
+        higher = self._torrent("Show.Complete.Series.1080p", "1080p", quality_score=80)
+        selector = self._prepare(automation, [episode, lower, higher])
+        await automation.check_library_quality()
+        # Both eligible candidates are passed; the real selector picks the
+        # higher-scoring one. No ineligible release reaches it.
+        assert selector.call_args.args[0] == [lower, higher]
+
+    async def test_no_complete_series_candidate_reports_no_upgrade(self, automation):
+        selector = self._prepare(automation, [self._torrent("Show.S01E03.2160p", "2160p")])
+        result = await automation.check_library_quality()
+        assert selector.call_count == 0
+        assert result.details["potential_upgrades"] == 0
+        assert result.details["execution_status"] == "success"
+        assert result.success is True
+        assert any("no confirmed complete-series release" in x
+                   for x in result.details["limitations"])
+
+    async def test_movie_upgrade_path_unchanged(self, automation):
+        movie = _make_item(tmdb_id="9", name="Test Movie", item_type="Movie")
+        movie.media_streams = [{
+            "Type": "Video", "Width": 1920, "Height": 1080,
+            "VideoRangeType": "SDR",
+        }]
+        automation.jf.get_library_items = AsyncMock(return_value=[movie])
+        best = self._torrent("Movie.2160p", "2160p", quality_score=90)
+        automation.utp.search_by_tmdb = AsyncMock(return_value=[best])
+        selector = MagicMock(return_value=best)
+        automation.search.get_best_release = selector
+        result = await automation.check_library_quality()
+        assert selector.call_args.args[0] == [best]
+        assert result.details["potential_upgrades"] == 1
