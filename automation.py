@@ -55,8 +55,9 @@ _COMPLETE_SERIES_RE = re.compile(
     # "Complete Ultimate Edition Series" must not imply series coverage.
     # Use explicit lookarounds rather than \b because '_' is a word character
     # and would otherwise break underscore-separated release names.
-    r"(?<![a-z0-9])(?:complete|full)[ ._\-]+ser(?:ies)?(?![a-z0-9])|"
-    r"(?<![a-z0-9])ser(?:ies)?[ ._\-]+(?:complete|full)(?![a-z0-9])",
+    # Require the full word "Series" — the abbreviation "Ser" is ambiguous.
+    r"(?<![a-z0-9])(?:complete|full)[ ._\-]+series(?![a-z0-9])|"
+    r"(?<![a-z0-9])series[ ._\-]+(?:complete|full)(?![a-z0-9])",
     re.IGNORECASE,
 )
 

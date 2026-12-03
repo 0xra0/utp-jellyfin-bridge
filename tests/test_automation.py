@@ -810,6 +810,22 @@ class TestReleaseCoverageClassification:
         assert self._coverage("Show.Complete.2024.BluRay.Series.2160p") == "unknown"
         assert self._coverage("Show.Complete.Extras.Collection.Series.2160p") == "unknown"
 
+    def test_abbreviated_ser_marker_is_not_complete_series(self):
+        # Only the full word "Series" establishes series-wide coverage;
+        # the abbreviated "Ser" must fall through to the conservative rules.
+        assert self._coverage("Show.Complete.Ser.2160p") == "unknown"
+        assert self._coverage("Show.Ser.Complete.2160p") == "unknown"
+        assert self._coverage("Show.Full.Ser.1080p") == "unknown"
+        assert self._coverage("Show.Ser.Full.1080p") == "unknown"
+
+    def test_full_series_word_and_both_orders_remain_recognized(self):
+        # The full word "Series" is still accepted in both marker orders and
+        # across every supported separator, including underscores.
+        assert self._coverage("Show.Complete.Series.2160p") == "series"
+        assert self._coverage("Show.Series.Complete.2160p") == "series"
+        assert self._coverage("Show_Full_Series_1080p") == "series"
+        assert self._coverage("Show-Series-Full-1080p") == "series"
+
     def test_marker_precedence_over_season_and_episode(self):
         assert self._coverage("Show.S01-S03.Complete.Series.2160p") == "series"
         assert self._coverage("Show.S01E03.Full.Series.2160p") == "series"
