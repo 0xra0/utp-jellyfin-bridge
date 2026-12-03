@@ -83,3 +83,112 @@ async def test_task_counts():
     task = s.get_task("test")
     assert task.run_count == 1
     assert task.error_count == 0
+
+
+async def test_overlap_prevention():
+    """Running a task that's already executing should be prevented."""
+    import asyncio
+    s = TaskScheduler()
+
+    started = asyncio.Event()
+    can_finish = asyncio.Event()
+
+    async def slow_task():
+        started.set()
+        await can_finish.wait()
+        return TaskResult(
+            task_name="slow", success=True,
+            started_at="2024-01-01T00:00:00",
+            finished_at="2024-01-01T00:00:02",
+        )
+
+    s.register("slow", slow_task, interval=60)
+
+    # Start the slow task
+    task1 = asyncio.create_task(s.run_now("slow"))
+    await started.wait()
+
+    # Try to run it again — should be rejected
+    result2 = await s.run_now("slow")
+    assert result2 is not None
+    assert result2.success is False
+    assert "already running" in (result2.error or "").lower()
+
+    # Let the first task finish
+    can_finish.set()
+    result1 = await task1
+    assert result1.success is True
+
+
+async def test_cancellation_during_execution():
+    """Cancellation during task execution should be handled safely."""
+    import asyncio
+    s = TaskScheduler()
+
+    async def cancellable_task():
+        await asyncio.sleep(10)  # Long-running
+        return TaskResult(
+            task_name="cancellable", success=True,
+            started_at="2024-01-01T00:00:00",
+            finished_at="2024-01-01T00:00:10",
+        )
+
+    s.register("cancellable", cancellable_task, interval=60)
+
+    # Start the task
+    task = asyncio.create_task(s.run_now("cancellable"))
+    await asyncio.sleep(0.1)  # Let it start
+
+    # Cancel it
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+    # The executing set should be cleaned up
+    assert "cancellable" not in s._executing
+
+
+async def test_toggle_task():
+    """Test the toggle_task method that manages runners."""
+    s = TaskScheduler()
+    s.register("test", dummy_success, interval=60, enabled=False)
+
+    # Toggle on (scheduler not running, so no runner created)
+    result = await s.toggle_task("test", True)
+    assert result is True
+    assert s.get_task("test").enabled is True
+
+    # Toggle off
+    result = await s.toggle_task("test", False)
+    assert result is True
+    assert s.get_task("test").enabled is False
+
+    # Toggle nonexistent
+    result = await s.toggle_task("nonexistent", True)
+    assert result is False
+
+
+async def test_partial_failure_reporting():
+    """Task results should be recorded even when tasks report partial failure."""
+    s = TaskScheduler()
+
+    async def partial_failure_task():
+        return TaskResult(
+            task_name="partial", success=True,  # Partial = success=True but with error
+            started_at="2024-01-01T00:00:00",
+            finished_at="2024-01-01T00:00:01",
+            details={"errors": 2, "partial_failure": True},
+            error="2 item(s) failed",
+        )
+
+    s.register("partial", partial_failure_task, interval=60)
+    result = await s.run_now("partial")
+    assert result.success is True
+    assert result.details["partial_failure"] is True
+    assert result.error is not None
+
+    history = s.get_history()
+    assert len(history) == 1
+    assert history[0]["error"] is not None

@@ -1,5 +1,6 @@
 """Tests for image_provider.py — SSRF protection, image extraction."""
 import pytest
+import socket
 import httpx
 from unittest.mock import AsyncMock, MagicMock, patch
 from image_provider import (
@@ -31,6 +32,7 @@ class TestSSRFProtection:
     def test_blocked_internal_network(self, provider):
         assert provider._is_url_allowed("http://10.0.0.1/admin") is False
         assert provider._is_url_allowed("http://192.168.1.1/router") is False
+        assert provider._is_url_allowed("http://172.16.0.1/internal") is False
 
     def test_blocked_metadata_endpoint(self, provider):
         assert provider._is_url_allowed(
@@ -43,10 +45,27 @@ class TestSSRFProtection:
     def test_blocked_non_http(self, provider):
         assert provider._is_url_allowed("file:///etc/passwd") is False
         assert provider._is_url_allowed("ftp://example.com/file") is False
+        assert provider._is_url_allowed("gopher://example.com/") is False
 
     def test_blocked_malformed_url(self, provider):
         assert provider._is_url_allowed("not a url") is False
         assert provider._is_url_allowed("") is False
+        assert provider._is_url_allowed("http://") is False
+
+    def test_blocked_ipv6_loopback(self, provider):
+        assert provider._is_url_allowed("http://[::1]:8096/secret") is False
+
+    def test_blocked_ipv6_link_local(self, provider):
+        assert provider._is_url_allowed("http://[fe80::1]/image") is False
+
+    def test_blocked_ipv6_private(self, provider):
+        assert provider._is_url_allowed("http://[fc00::1]/image") is False
+
+    def test_blocked_ip_literal_private(self, provider):
+        """Even if a private IP were in the allowlist, it should be blocked."""
+        with patch.dict("os.environ", {"IMAGE_PROXY_ALLOWED_HOSTS": "10.0.0.1"}):
+            p = ImageProvider()
+            assert p._is_url_allowed("http://10.0.0.1/admin") is False
 
     async def test_fetch_blocked_url_returns_none(self, provider):
         result = await provider.fetch_image("http://127.0.0.1:8096/secret")
@@ -54,13 +73,15 @@ class TestSSRFProtection:
 
     async def test_fetch_allowed_url(self, provider):
         mock_resp = MagicMock()
+        mock_resp.status_code = 200
         mock_resp.content = b"fake-image-data"
         mock_resp.headers = {"content-type": "image/jpeg"}
         mock_resp.raise_for_status = MagicMock()
         with patch.object(provider._client, "get", new=AsyncMock(return_value=mock_resp)):
-            result = await provider.fetch_image(
-                "https://image.tmdb.org/t/p/w500/test.jpg"
-            )
+            with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(return_value=True)):
+                result = await provider.fetch_image(
+                    "https://image.tmdb.org/t/p/w500/test.jpg"
+                )
         assert result is not None
         data, ct = result
         assert data == b"fake-image-data"
@@ -68,14 +89,111 @@ class TestSSRFProtection:
 
     async def test_fetch_rejects_non_image_content_type(self, provider):
         mock_resp = MagicMock()
+        mock_resp.status_code = 200
         mock_resp.content = b"<html>secret</html>"
         mock_resp.headers = {"content-type": "text/html"}
         mock_resp.raise_for_status = MagicMock()
         with patch.object(provider._client, "get", new=AsyncMock(return_value=mock_resp)):
-            result = await provider.fetch_image(
-                "https://image.tmdb.org/t/p/w500/test.jpg"
-            )
+            with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(return_value=True)):
+                result = await provider.fetch_image(
+                    "https://image.tmdb.org/t/p/w500/test.jpg"
+                )
         assert result is None
+
+    async def test_fetch_rejects_oversized_response(self, provider):
+        """Responses exceeding the max size limit should be rejected."""
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.content = b"x" * (ImageProvider._MAX_RESPONSE_SIZE + 1)
+        mock_resp.headers = {
+            "content-type": "image/jpeg",
+            "content-length": str(ImageProvider._MAX_RESPONSE_SIZE + 1),
+        }
+        mock_resp.raise_for_status = MagicMock()
+        with patch.object(provider._client, "get", new=AsyncMock(return_value=mock_resp)):
+            with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(return_value=True)):
+                result = await provider.fetch_image(
+                    "https://image.tmdb.org/t/p/w500/big.jpg"
+                )
+        assert result is None
+
+    async def test_fetch_rejects_redirect_to_unauthorized(self, provider):
+        """Redirects to unallowed hosts should be blocked."""
+        redirect_resp = MagicMock()
+        redirect_resp.status_code = 302
+        redirect_resp.headers = {"location": "http://evil.com/image.jpg"}
+
+        with patch.object(provider._client, "get", new=AsyncMock(return_value=redirect_resp)):
+            with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(return_value=True)):
+                result = await provider.fetch_image(
+                    "https://image.tmdb.org/t/p/w500/test.jpg"
+                )
+        assert result is None
+
+    async def test_fetch_follows_allowed_redirect(self, provider):
+        """Redirects to allowed hosts should be followed."""
+        redirect_resp = MagicMock()
+        redirect_resp.status_code = 302
+        redirect_resp.headers = {"location": "https://img.utp.pm/redirected.png"}
+
+        final_resp = MagicMock()
+        final_resp.status_code = 200
+        final_resp.content = b"image-data"
+        final_resp.headers = {"content-type": "image/png"}
+        final_resp.raise_for_status = MagicMock()
+
+        with patch.object(provider._client, "get", new=AsyncMock(
+            side_effect=[redirect_resp, final_resp]
+        )):
+            with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(return_value=True)):
+                result = await provider.fetch_image(
+                    "https://image.tmdb.org/t/p/w500/test.jpg"
+                )
+        assert result is not None
+        assert result[1] == "image/png"
+
+    async def test_fetch_rejects_too_many_redirects(self, provider):
+        """More than 5 redirects should be rejected."""
+        redirect_resp = MagicMock()
+        redirect_resp.status_code = 302
+        redirect_resp.headers = {"location": "https://image.tmdb.org/loop.jpg"}
+
+        with patch.object(provider._client, "get", new=AsyncMock(return_value=redirect_resp)):
+            with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(return_value=True)):
+                result = await provider.fetch_image(
+                    "https://image.tmdb.org/t/p/w500/test.jpg"
+                )
+        assert result is None
+
+    async def test_dns_resolution_blocks_private_ip(self, provider):
+        """If DNS resolves to a private IP, the request should be blocked."""
+        with patch("socket.getaddrinfo", return_value=[
+            (socket.AF_INET, None, None, None, ("127.0.0.1", 0))
+        ]):
+            result = await provider._resolve_and_validate_host("image.tmdb.org")
+        assert result is False
+
+    async def test_dns_resolution_blocks_link_local(self, provider):
+        """If DNS resolves to a link-local IP (metadata), block it."""
+        with patch("socket.getaddrinfo", return_value=[
+            (socket.AF_INET, None, None, None, ("169.254.169.254", 0))
+        ]):
+            result = await provider._resolve_and_validate_host("image.tmdb.org")
+        assert result is False
+
+    async def test_dns_resolution_allows_public_ip(self, provider):
+        """Public IPs should pass DNS validation."""
+        with patch("socket.getaddrinfo", return_value=[
+            (socket.AF_INET, None, None, None, ("104.18.32.7", 0))
+        ]):
+            result = await provider._resolve_and_validate_host("image.tmdb.org")
+        assert result is True
+
+    async def test_dns_resolution_failure_blocks(self, provider):
+        """DNS resolution failure should block the request."""
+        with patch("socket.getaddrinfo", side_effect=socket.gaierror("DNS failed")):
+            result = await provider._resolve_and_validate_host("nonexistent.host")
+        assert result is False
 
     def test_custom_allowed_hosts(self):
         with patch.dict("os.environ", {"IMAGE_PROXY_ALLOWED_HOSTS": "custom.host,another.host"}):
@@ -83,6 +201,16 @@ class TestSSRFProtection:
             assert p._is_url_allowed("https://custom.host/img.png") is True
             assert p._is_url_allowed("https://another.host/img.png") is True
             assert p._is_url_allowed("https://image.tmdb.org/t/p/w500/x.jpg") is True
+
+    def test_redirect_validation(self, provider):
+        """Redirect targets must pass the same URL validation."""
+        assert provider._is_redirect_allowed("https://image.tmdb.org/t/p/original/x.jpg") is True
+        assert provider._is_redirect_allowed("http://127.0.0.1/secret") is False
+        assert provider._is_redirect_allowed("https://evil.com/image") is False
+
+    def test_follow_redirects_disabled(self, provider):
+        """The HTTP client must have follow_redirects disabled."""
+        assert provider._client.follow_redirects is False
 
 
 class TestTMDBPosterUpgrade:

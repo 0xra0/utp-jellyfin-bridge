@@ -1,4 +1,4 @@
-# UTP ↔ Jellyfin Bridge v2.0.0
+# UTP ↔ Jellyfin Bridge v2.0.1
 
 A bridge between Jellyfin and the utp.to (UNIT3D) tracker, providing advanced torrent search, release comparison, quality analysis, qBittorrent integration, and automated monitoring.
 
@@ -34,17 +34,20 @@ All optional integrations are disabled when their URL and API key environment va
 ### Automation
 - **Library refresh** — periodically syncs Jellyfin library cache (enabled by default)
 - **New release detection** — monitors for new releases matching your library (disabled by default)
-- **Quality monitoring** — checks if better versions are available (disabled by default)
+- **Quality monitoring** — checks if better versions are available, comparing actual library quality (disabled by default)
 - **Notifications** — alerts for new releases, 4K, Ukrainian audio (disabled by default)
 - Release detection state is persisted to disk and survives application restarts
+- Automatic torrent downloading is **disabled by default** and must be explicitly enabled
 
 ### Admin Panel
+- Session-based authentication with HttpOnly, SameSite=Strict cookies
 - Service status monitoring (UTOPIA, Jellyfin, qBittorrent, all integrations)
 - Task scheduler with enable/disable and manual run
 - Task execution history with details and errors
 - Cache management with clear function
 - Configuration viewer
 - Log viewer (task history)
+- XSS-safe DOM construction (no innerHTML with untrusted data)
 
 ## Quick Start
 
@@ -61,12 +64,12 @@ All optional integrations are disabled when their URL and API key environment va
 git clone <repo-url>
 cd utp-jellyfin-bridge
 
-# Install dependencies
-uv sync
+# Install dependencies (locked, reproducible)
+uv sync --frozen
 
 # Configure
 cp .env.example .env
-# Edit .env with your settings
+# Edit .env with your settings — set ADMIN_API_KEY for production!
 
 # Run
 uv run uvicorn server:app --host 0.0.0.0 --port 8504
@@ -78,29 +81,30 @@ uv run uvicorn server:app --host 0.0.0.0 --port 8504
 docker compose up -d
 ```
 
-The Docker image runs as a non-root user. State data (release detection) is persisted in a named volume at `/data/utp-bridge-state`.
+The Docker image:
+- Runs as a non-root user (`appuser`, UID 1000)
+- Uses multi-stage builds for small image size
+- Persists release detection state in a named volume (`/data/utp-bridge-state`)
+- Health check on `/health` endpoint
+- Graceful shutdown with 10-second timeout
 
 ### qBittorrent Setup
 
-The bridge expects qBittorrent WebUI to be accessible. If running qBittorrent in a container:
+When using Docker Compose, the bridge communicates with qBittorrent over the internal Docker network using the service name `qbittorrent` as the hostname:
 
 ```bash
-docker run -d --name qbittorrent \
-  -e WEBUI_PORT=8082 \
-  -p 8082:8082 \
-  -p 60956:60956 \
-  -v qbittorrent-config:/config \
-  -v media-data:/data \
-  linuxserver/qbittorrent:latest
-```
-
-Set the WebUI credentials in `.env`:
-```
-QBITTORRENT_URL=http://127.0.0.1:8082
-QBITTORRENT_USERNAME=admin
-QBITTORRENT_PASSWORD=adminadmin
+# .env
+QBITTORRENT_URL=http://qbittorrent:8082
+QBITTORRENT_USERNAME=your_username
+QBITTORRENT_PASSWORD=your_password
 QBITTORRENT_SAVE_PATH=/data/Movies
 ```
+
+**Important:** There are no default qBittorrent credentials — you must set `QBITTORRENT_USERNAME` and `QBITTORRENT_PASSWORD` explicitly. The qBittorrent WebUI is not exposed publicly by default in docker-compose.yml. Uncomment the ports section only if you need external access, and ensure credentials are changed from defaults first.
+
+Both containers share the `media-data` volume, so download paths are consistent — qBittorrent downloads to `/data/Movies` and Jellyfin reads from the same path.
+
+For externally hosted qBittorrent installations, simply set `QBITTORRENT_URL` to the full URL.
 
 ## Configuration
 
@@ -115,22 +119,29 @@ All configuration is via environment variables (`.env` file):
 | `JELLYFIN_USERNAME` | — | Jellyfin username |
 | `JELLYFIN_PASSWORD` | — | Jellyfin password |
 
+### Authentication (REQUIRED for production)
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `ADMIN_API_KEY` | — | API key for admin/mutation endpoints (X-API-Key header) |
+| `ADMIN_PASSWORD` | — | Password for web panel login (falls back to ADMIN_API_KEY) |
+| `SESSION_LIFETIME` | `43200` | Session lifetime in seconds (default: 12 hours) |
+
 ### Server
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `BRIDGE_HOST` | `0.0.0.0` | Bind address |
 | `BRIDGE_PORT` | `8504` | Server port |
-| `ADMIN_API_KEY` | — | API key for admin/mutation endpoints (see Security) |
 | `CORS_ORIGINS` | — | Comma-separated allowed origins (empty = no CORS) |
 
 ### qBittorrent
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `QBITTORRENT_URL` | `http://127.0.0.1:8082` | qBittorrent WebUI URL |
-| `QBITTORRENT_USERNAME` | `admin` | WebUI username |
-| `QBITTORRENT_PASSWORD` | `adminadmin` | WebUI password |
+| `QBITTORRENT_URL` | `http://qbittorrent:8082` | qBittorrent WebUI URL |
+| `QBITTORRENT_USERNAME` | — | WebUI username (must be set) |
+| `QBITTORRENT_PASSWORD` | — | WebUI password (must be set) |
 | `QBITTORRENT_SAVE_PATH` | `/data/Movies` | Default download path |
 
 ### Automation
@@ -151,7 +162,7 @@ All configuration is via environment variables (`.env` file):
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `IMAGE_PROXY_ALLOWED_HOSTS` | `image.tmdb.org,img.utp.pm,img.utp.to` | Comma-separated allowed image hosts |
+| `IMAGE_PROXY_ALLOWED_HOSTS` | `image.tmdb.org,img.utp.pm,img.utp.to` | Comma-separated allowed image hosts (additional to defaults) |
 
 ### Optional Integrations
 
@@ -165,26 +176,88 @@ All disabled when empty:
 
 ## Security
 
-### Admin API Authentication
+### Authentication Model
 
-When `ADMIN_API_KEY` is set, all mutation endpoints (download, task control, cache clear, notifications, integration add) require an `X-API-Key` header. When unset, endpoints are unprotected (suitable for local-only deployments behind a reverse proxy).
+The bridge uses a dual authentication mechanism:
+
+1. **API Key (programmatic access):** Set `ADMIN_API_KEY` and include `X-API-Key: <key>` header in requests. Used for API integrations, scripts, and automation.
+
+2. **Session Cookie (web admin panel):** Log in at `/login` with `ADMIN_PASSWORD` (or `ADMIN_API_KEY` if no password is set). The server creates an HttpOnly, SameSite=Strict session cookie. Used for browser-based admin panel access.
+
+**Fail-secure:** If `ADMIN_API_KEY` is not configured, admin endpoints are only accessible from loopback addresses (127.0.0.1, ::1). Remote requests are rejected with 401. This allows convenient local development without compromising production security.
+
+### Protected Endpoints
+
+All mutation endpoints require authentication:
+- `POST /api/qbittorrent/download`
+- `POST /api/integrations/radarr/add`
+- `POST /api/integrations/sonarr/add`
+- `POST /api/notify`
+- `POST /api/tasks/{name}/run`
+- `POST /api/tasks/{name}/toggle`
+- `POST /api/cache/clear`
+
+Sensitive GET endpoints require authentication (or loopback):
+- `GET /api/stats`
+- `GET /api/tasks`
+- `GET /api/tasks/history`
+- `GET /api/qbittorrent/status`
+- `GET /api/qbittorrent/torrents`
+- `GET /api/integrations`
+
+Public endpoints (no auth required):
+- `GET /health`
+- `GET /` (library browser)
+- `GET /search/{item_id}` (search page)
+- `GET /torrent/{id}` (torrent details)
+- `GET /compare/{tmdb_id}` (comparison page)
+- `GET /api/search/*` (search APIs)
+- `GET /api/torrent/{id}` (torrent detail API)
+
+### CSRF Protection
+
+- Session cookies use `SameSite=Strict` to prevent CSRF attacks
+- API key authentication uses headers (not cookies), which are not vulnerable to CSRF
+- No API keys are exposed in frontend JavaScript, URLs, or localStorage
 
 ### SSRF Protection
 
-The image proxy endpoint (`/img/proxy`) only fetches URLs from a configurable allowlist of hostnames. The default allowlist covers TMDB and UTOPIA image hosts. Additional hosts can be added via `IMAGE_PROXY_ALLOWED_HOSTS`. Internal/private IP addresses are blocked.
+The image proxy (`/img/proxy`) implements defense-in-depth SSRF protection:
+
+- **Hostname allowlist:** Only known image hosts (TMDB, UTOPIA) plus configurable extras
+- **IP validation:** Blocks loopback, private, link-local, reserved, and multicast IPs
+- **DNS resolution validation:** Resolves hostnames and checks all resolved IPs
+- **DNS rebinding prevention:** Validates resolved IPs before connecting
+- **Manual redirect handling:** Redirects are disabled at HTTP level; each redirect destination is independently validated
+- **Protocol restriction:** Only HTTP and HTTPS allowed
+- **Content-type validation:** Response must be an image type
+- **Size limit:** Maximum 10 MiB response
+- **Timeouts:** Separate connect (5s) and read (15s) timeouts
+
+### XSS Protection
+
+The admin panel uses safe DOM construction (`createElement`, `textContent`) instead of `innerHTML` for all untrusted data, including torrent names, task history, integration responses, and error messages.
 
 ### Recommended Production Setup
 
 1. Set `ADMIN_API_KEY` to a strong random value
-2. Run behind a reverse proxy with TLS
-3. Do not expose the bridge port publicly without authentication
-4. Use Docker secrets or a secure `.env` file for credentials
+2. Set `ADMIN_PASSWORD` (or use the API key for login)
+3. Run behind a reverse proxy with TLS (nginx, Caddy, Traefik)
+4. Do not expose the bridge port publicly without authentication
+5. Set qBittorrent credentials explicitly — no defaults are provided
+6. Use Docker secrets or a secure `.env` file for all credentials
 
 ## API Endpoints
 
+### Authentication
+- `GET /login` — Login page (HTML)
+- `POST /api/auth/login` — Create session (returns HttpOnly cookie)
+- `POST /api/auth/logout` — Destroy session
+- `GET /api/auth/status` — Check authentication status
+
 ### Web UI
 - `GET /` — Library browser (HTML)
-- `GET /admin` — Admin panel (HTML)
+- `GET /admin` — Admin panel (HTML, requires auth)
 - `GET /compare/{tmdb_id}` — Release comparison table (HTML)
 - `GET /search/{item_id}` — Search for a Jellyfin library item (HTML)
 - `GET /torrent/{id}` — Torrent details (HTML)
@@ -200,12 +273,12 @@ The image proxy endpoint (`/img/proxy`) only fetches URLs from a configurable al
 - `GET /api/user` — UTOPIA user info
 
 ### qBittorrent
-- `GET /api/qbittorrent/status` — Connection status
-- `GET /api/qbittorrent/torrents` — List torrents
+- `GET /api/qbittorrent/status` — Connection status *(auth)*
+- `GET /api/qbittorrent/torrents` — List torrents *(auth)*
 - `POST /api/qbittorrent/download?torrent_id=...` — Add torrent *(admin)*
 
 ### Integrations
-- `GET /api/integrations` — All integration statuses
+- `GET /api/integrations` — All integration statuses *(auth)*
 - `GET /api/integrations/radarr/movies` — Radarr movies
 - `POST /api/integrations/radarr/add?tmdb_id=...` — Add to Radarr *(admin)*
 - `GET /api/integrations/sonarr/series` — Sonarr series
@@ -216,27 +289,49 @@ The image proxy endpoint (`/img/proxy`) only fetches URLs from a configurable al
 - `POST /api/notify?title=...&message=...` — Send notification *(admin)*
 
 ### Tasks & Admin
-- `GET /api/tasks` — List scheduled tasks
-- `GET /api/tasks/history` — Task execution history
+- `GET /api/tasks` — List scheduled tasks *(auth)*
+- `GET /api/tasks/history` — Task execution history *(auth)*
 - `POST /api/tasks/{name}/run` — Manually run a task *(admin)*
 - `POST /api/tasks/{name}/toggle?enabled=true` — Enable/disable task *(admin)*
-- `GET /api/stats` — API statistics
+- `GET /api/stats` — API statistics *(auth)*
 - `POST /api/cache/clear` — Clear cache *(admin)*
 
 ### Other
-- `GET /health` — Health check
+- `GET /health` — Health check (public)
 - `GET /img/proxy?url=...` — Image proxy (SSRF-protected)
 
-*(admin)* = requires `X-API-Key` header when `ADMIN_API_KEY` is set
+*(auth)* = requires `X-API-Key` header or session cookie (or loopback if no key configured)
+*(admin)* = requires `X-API-Key` header or session cookie
 
 ## Testing
 
 ```bash
-uv sync --extra dev
+# Install dev dependencies
+uv sync --frozen --extra dev
+
+# Run all tests
 uv run pytest tests/ -v
+
+# Run specific test category
+uv run pytest tests/test_server_auth.py -v
+uv run pytest tests/test_image_provider.py -v
 ```
 
 Tests use mocks for all external services (UTOPIA, Jellyfin, qBittorrent, integrations). No real credentials are required.
+
+### Test Coverage
+
+- **test_server_auth.py** — Authentication, authorization, session management, fail-secure behavior
+- **test_image_provider.py** — SSRF protection (IPs, DNS, redirects, size, content-type), image extraction
+- **test_integration_manager.py** — All integrations, health checks, disabled vs unhealthy, timeouts
+- **test_automation.py** — Release detection, state persistence, quality comparison, partial failures
+- **test_task_scheduler.py** — Overlap prevention, cancellation, task toggling, history
+- **test_qbittorrent_client.py** — Auth, session renewal, torrent operations
+- **test_utp_client.py** — API failures, retries, caching, stats
+- **test_jellyfin_client.py** — Auth, 401 re-auth, item parsing
+- **test_media_info_parser.py** — Release name parsing, MediaInfo analysis
+- **test_torrent_search.py** — Filtering, sorting, comparison
+- **test_cache_manager.py** — Cache operations
 
 ## Architecture
 
@@ -244,12 +339,13 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed design documentation.
 
 ## Troubleshooting
 
+- **Admin panel shows "Not authenticated"**: Log in at `/login` with your `ADMIN_PASSWORD` or `ADMIN_API_KEY`
+- **API returns 401**: Include `X-API-Key` header with your `ADMIN_API_KEY` value
 - **Jellyfin auth fails**: Verify `JELLYFIN_URL`, `JELLYFIN_USERNAME`, `JELLYFIN_PASSWORD`
 - **UTOPIA API errors**: Check `UTP_API_TOKEN` is valid
-- **qBittorrent offline**: Ensure WebUI is enabled and credentials match
+- **qBittorrent offline**: Ensure WebUI is enabled, credentials are set, and `QBITTORRENT_URL` uses the Docker service name (`qbittorrent`) when in Compose
 - **No search results**: Verify the library item has TMDB/IMDb/TVDB IDs in Jellyfin
 - **Image proxy returns 502**: URL host not in allowlist — add via `IMAGE_PROXY_ALLOWED_HOSTS`
-- **Admin endpoints return 401**: Set `ADMIN_API_KEY` and include `X-API-Key` header
 
 ## Known Limitations
 
@@ -258,6 +354,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed design documentation.
 - No dedicated categories/types/resolutions list endpoints in UTOPIA API
 - Quality scoring is heuristic-based (resolution, codec, HDR, audio, source) and may not match subjective quality
 - Release detection state is file-based (JSON) — not suitable for multi-instance deployments without shared storage
+- Library quality comparison infers current quality from file names/paths (Jellyfin doesn't expose MediaInfo via API)
 
 ## License
 

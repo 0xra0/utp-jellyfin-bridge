@@ -163,17 +163,21 @@ class AutomationTasks:
 
             self._save_state()
 
+            # Report partial failure if some items errored
+            partial_failure = errors > 0 and errors < len(searchable)
             return TaskResult(
                 task_name="detect_new_releases",
-                success=True,
+                success=errors == 0 or partial_failure,
                 started_at=started,
                 finished_at=datetime.now(timezone.utc).isoformat(),
                 details={
                     "items_checked": len(searchable),
                     "new_releases": len(new_releases),
                     "errors": errors,
+                    "partial_failure": partial_failure,
                     "releases": new_releases[:10],  # Limit in response
                 },
+                error=f"{errors} item(s) failed" if partial_failure else None,
             )
         except Exception as e:
             return TaskResult(
@@ -185,9 +189,15 @@ class AutomationTasks:
             )
 
     async def check_library_quality(self) -> TaskResult:
-        """Check quality of existing library content against available releases."""
+        """Check quality of existing library content against available releases.
+
+        Compares the actual media quality of library items (resolution, codec,
+        HDR) against the best available release on UTOPIA. Reports items where
+        a significantly better version is available.
+        """
         started = datetime.now(timezone.utc).isoformat()
         upgrades: list[dict] = []
+        errors = 0
 
         try:
             items = await self.jf.get_library_items()
@@ -207,9 +217,17 @@ class AutomationTasks:
                         continue
 
                     a = best.analysis
-                    # Check if there's a significantly better version available
-                    # (quality score >= 80 and 4K)
-                    if a.quality_score >= 80 and a.resolution == "2160p":
+
+                    # Determine current library item quality from its path/name.
+                    # Jellyfin MediaItem doesn't carry MediaInfo, so we infer
+                    # from the item name/path which typically contains resolution.
+                    current_quality = self._infer_item_quality(item)
+
+                    # An upgrade is available if the best release is better
+                    # than what's currently in the library.
+                    is_upgrade = self._is_quality_upgrade(current_quality, a)
+
+                    if is_upgrade:
                         upgrades.append({
                             "item_name": item.name,
                             "tmdb_id": item.tmdb_id,
@@ -219,23 +237,30 @@ class AutomationTasks:
                             "hdr": a.hdr,
                             "has_ukrainian_audio": a.has_ukrainian_audio,
                             "freeleech": best.is_freeleech,
+                            "current_resolution": current_quality.get("resolution"),
+                            "current_hdr": current_quality.get("hdr"),
                         })
 
                 except Exception as e:
                     logger.warning(
                         "Quality check error for %s: %s", item.name, e
                     )
+                    errors += 1
 
+            partial_failure = errors > 0 and errors < len(searchable[:50])
             return TaskResult(
                 task_name="check_library_quality",
-                success=True,
+                success=errors == 0 or partial_failure,
                 started_at=started,
                 finished_at=datetime.now(timezone.utc).isoformat(),
                 details={
                     "items_checked": len(searchable[:50]),
                     "potential_upgrades": len(upgrades),
+                    "errors": errors,
+                    "partial_failure": partial_failure,
                     "upgrades": upgrades[:10],
                 },
+                error=f"{errors} item(s) failed" if partial_failure else None,
             )
         except Exception as e:
             return TaskResult(
@@ -282,3 +307,73 @@ class AutomationTasks:
             priority="default",
             tags="ukrainian_audio",
         )
+
+    # --- Quality comparison helpers ---
+
+    _RESOLUTION_RANK = {
+        "": 0, None: 0,
+        "480p": 1, "576p": 2,
+        "720p": 3, "1080p": 4,
+        "2160p": 5, "4320p": 6,
+    }
+
+    def _infer_item_quality(self, item) -> dict:
+        """Infer the current quality of a library item from its name/path.
+
+        Jellyfin MediaItems don't carry parsed MediaInfo, so we extract
+        resolution and HDR hints from the file path/name which typically
+        contains release-name-style quality tags.
+        """
+        import re
+        text = f"{item.name} {item.path or ''}"
+        text_lower = text.lower()
+
+        # Resolution
+        resolution = None
+        if "2160p" in text_lower or "4k" in text_lower or "uhd" in text_lower:
+            resolution = "2160p"
+        elif "1080p" in text_lower or "fhd" in text_lower:
+            resolution = "1080p"
+        elif "720p" in text_lower or "hd" in text_lower:
+            resolution = "720p"
+        elif "480p" in text_lower:
+            resolution = "480p"
+
+        # HDR
+        hdr = "SDR"
+        if "hdr10+" in text_lower or "hdr10plus" in text_lower:
+            hdr = "HDR10+"
+        elif "dolby vision" in text_lower or "dovi" in text_lower or "dv " in text_lower:
+            hdr = "Dolby Vision"
+        elif "hdr10" in text_lower:
+            hdr = "HDR10"
+        elif "hdr" in text_lower:
+            hdr = "HDR"
+
+        return {"resolution": resolution, "hdr": hdr}
+
+    def _is_quality_upgrade(self, current: dict, best_analysis) -> bool:
+        """Determine if the best available release is a meaningful upgrade.
+
+        An upgrade is when:
+        - The best release has higher resolution than current, OR
+        - Same resolution but current is SDR and best has HDR, OR
+        - The quality score difference is significant (>= 20 points)
+        """
+        cur_res = current.get("resolution")
+        best_res = best_analysis.resolution
+        cur_rank = self._RESOLUTION_RANK.get(cur_res, 0)
+        best_rank = self._RESOLUTION_RANK.get(best_res, 0)
+
+        # Resolution upgrade
+        if best_rank > cur_rank:
+            return True
+
+        # Same resolution, HDR upgrade
+        if best_rank == cur_rank and best_rank > 0:
+            cur_hdr = current.get("hdr", "SDR")
+            best_hdr = best_analysis.hdr
+            if cur_hdr == "SDR" and best_hdr != "SDR":
+                return True
+
+        return False

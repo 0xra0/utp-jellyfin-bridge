@@ -97,108 +97,219 @@
         .config-row .key { color: var(--text-dim); }
         .config-row .val { font-family: monospace; }
         .config-row .masked { color: var(--text-dim); font-style: italic; }
+        .auth-banner {
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 12px 16px;
+            margin-bottom: 20px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .auth-banner.unauth { border-color: var(--red); }
+        .auth-banner .auth-status { font-size: 0.85em; }
+        .auth-banner .auth-actions { display: flex; gap: 10px; }
+        .auth-banner .btn-sm { font-size: 0.8em; }
+        #content { display: none; }
+        #auth-check { display: block; }
     </style>
 </head>
 <body>
     <h1>⚙️ Admin Panel</h1>
-    <p class="subtitle">UTP ↔ Jellyfin Bridge v2.0 — Configuration & Monitoring</p>
+    <p class="subtitle">UTP ↔ Jellyfin Bridge v2.0.1 — Configuration & Monitoring</p>
 
-    <div class="nav">
-        <a href="#status" class="active">Status</a>
-        <a href="#tasks">Tasks</a>
-        <a href="#cache">Cache</a>
-        <a href="#config">Configuration</a>
-        <a href="#logs">Logs</a>
-        <a href="/">← Back to Library</a>
-    </div>
-
-    <!-- Status Section -->
-    <div class="section" id="status">
-        <h2>Service Status</h2>
-        <div class="grid" id="status-grid">
-            <div class="card"><p style="color: var(--text-dim);">Loading...</p></div>
-        </div>
-
-        <h2>API Statistics</h2>
-        <div class="grid" id="stats-grid">
-            <div class="card"><p style="color: var(--text-dim);">Loading...</p></div>
-        </div>
-
-        <div class="actions">
-            <button class="btn" onclick="refreshStatus()">🔄 Refresh</button>
-            <button class="btn btn-secondary" onclick="testConnections()">🔌 Test Connections</button>
+    <div class="auth-banner" id="auth-banner">
+        <span class="auth-status" id="auth-status">Checking authentication…</span>
+        <div class="auth-actions">
+            <a href="/login" class="btn btn-sm">Login</a>
+            <button class="btn btn-sm btn-secondary" id="logout-btn" style="display:none;" onclick="doLogout()">Logout</button>
         </div>
     </div>
 
-    <!-- Tasks Section -->
-    <div class="section" id="tasks">
-        <h2>Task Scheduler</h2>
-        <div class="card">
-            <table>
-                <thead>
-                    <tr><th>Name</th><th>Enabled</th><th>Interval</th><th>Last Run</th><th>Runs</th><th>Errors</th><th>Status</th><th>Actions</th></tr>
-                </thead>
-                <tbody id="tasks-body">
-                    <tr><td colspan="8" style="color: var(--text-dim);">Loading...</td></tr>
-                </tbody>
-            </table>
+    <div id="content">
+        <div class="nav">
+            <a href="#status" class="active">Status</a>
+            <a href="#tasks">Tasks</a>
+            <a href="#cache">Cache</a>
+            <a href="#config">Configuration</a>
+            <a href="#logs">Logs</a>
+            <a href="/">← Back to Library</a>
         </div>
 
-        <h2>Task History</h2>
-        <div class="card">
-            <table>
-                <thead>
-                    <tr><th>Task</th><th>Success</th><th>Started</th><th>Finished</th><th>Details</th><th>Error</th></tr>
-                </thead>
-                <tbody id="history-body">
-                    <tr><td colspan="6" style="color: var(--text-dim);">Loading...</td></tr>
-                </tbody>
-            </table>
-        </div>
-    </div>
+        <!-- Status Section -->
+        <div class="section" id="status">
+            <h2>Service Status</h2>
+            <div class="grid" id="status-grid">
+                <div class="card"><p style="color: var(--text-dim);">Loading...</p></div>
+            </div>
 
-    <!-- Cache Section -->
-    <div class="section" id="cache">
-        <h2>Cache Management</h2>
-        <div class="card" id="cache-card">
-            <p style="color: var(--text-dim);">Loading...</p>
-        </div>
-        <div class="actions">
-            <button class="btn" onclick="clearCache()">🗑️ Clear Cache</button>
-            <button class="btn btn-secondary" onclick="refreshCache()">🔄 Refresh</button>
-        </div>
-    </div>
+            <h2>API Statistics</h2>
+            <div class="grid" id="stats-grid">
+                <div class="card"><p style="color: var(--text-dim);">Loading...</p></div>
+            </div>
 
-    <!-- Config Section -->
-    <div class="section" id="config">
-        <h2>Configuration</h2>
-        <div class="card" id="config-card">
-            <p style="color: var(--text-dim);">Loading...</p>
+            <div class="actions">
+                <button class="btn" onclick="refreshStatus()">🔄 Refresh</button>
+                <button class="btn btn-secondary" onclick="testConnections()">🔌 Test Connections</button>
+            </div>
         </div>
-        <div class="actions">
-            <button class="btn btn-secondary" onclick="exportConfig()">📥 Export Config</button>
-        </div>
-    </div>
 
-    <!-- Logs Section -->
-    <div class="section" id="logs">
-        <h2>Recent Log Entries</h2>
-        <div class="log-viewer" id="log-viewer">
-            Loading...
+        <!-- Tasks Section -->
+        <div class="section" id="tasks">
+            <h2>Task Scheduler</h2>
+            <div class="card">
+                <table>
+                    <thead>
+                        <tr><th>Name</th><th>Enabled</th><th>Interval</th><th>Last Run</th><th>Runs</th><th>Errors</th><th>Status</th><th>Actions</th></tr>
+                    </thead>
+                    <tbody id="tasks-body">
+                        <tr><td colspan="8" style="color: var(--text-dim);">Loading...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+
+            <h2>Task History</h2>
+            <div class="card">
+                <table>
+                    <thead>
+                        <tr><th>Task</th><th>Success</th><th>Started</th><th>Finished</th><th>Details</th><th>Error</th></tr>
+                    </thead>
+                    <tbody id="history-body">
+                        <tr><td colspan="6" style="color: var(--text-dim);">Loading...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- Cache Section -->
+        <div class="section" id="cache">
+            <h2>Cache Management</h2>
+            <div class="card" id="cache-card">
+                <p style="color: var(--text-dim);">Loading...</p>
+            </div>
+            <div class="actions">
+                <button class="btn" onclick="clearCache()">🗑️ Clear Cache</button>
+                <button class="btn btn-secondary" onclick="refreshCache()">🔄 Refresh</button>
+            </div>
+        </div>
+
+        <!-- Config Section -->
+        <div class="section" id="config">
+            <h2>Configuration</h2>
+            <div class="card" id="config-card">
+                <p style="color: var(--text-dim);">Loading...</p>
+            </div>
+            <div class="actions">
+                <button class="btn btn-secondary" onclick="exportConfig()">📥 Export Config</button>
+            </div>
+        </div>
+
+        <!-- Logs Section -->
+        <div class="section" id="logs">
+            <h2>Recent Log Entries</h2>
+            <div class="log-viewer" id="log-viewer">
+                Loading...
+            </div>
         </div>
     </div>
 
     <script>
         const API = window.location.origin;
 
+        // --- Safe DOM helpers (prevent XSS) ---
+
+        function esc(text) {
+            // Escape text for safe insertion into HTML
+            const div = document.createElement('div');
+            div.textContent = String(text);
+            return div.innerHTML;
+        }
+
+        function createEl(tag, opts) {
+            const el = document.createElement(tag);
+            if (opts) {
+                if (opts.text) el.textContent = opts.text;
+                if (opts.html) el.innerHTML = opts.html;
+                if (opts.className) el.className = opts.className;
+                if (opts.attrs) {
+                    for (const [k, v] of Object.entries(opts.attrs)) {
+                        el.setAttribute(k, v);
+                    }
+                }
+                if (opts.onclick) el.onclick = opts.onclick;
+                if (opts.style) el.style.cssText = opts.style;
+            }
+            return el;
+        }
+
+        function clearEl(el) {
+            while (el.firstChild) el.removeChild(el.firstChild);
+        }
+
+        // --- Authenticated fetch with error handling ---
+
         async function fetchJSON(url, opts) {
             try {
                 const resp = await fetch(url, opts);
+                if (resp.status === 401) {
+                    showAuthRequired();
+                    return { _error: '401' };
+                }
+                if (resp.status === 403) {
+                    return { _error: '403: Forbidden' };
+                }
+                if (!resp.ok) {
+                    return { _error: resp.status + ': ' + resp.statusText };
+                }
                 return await resp.json();
             } catch (e) {
-                return { error: e.message };
+                return { _error: e.message };
             }
         }
+
+        async function postJSON(url) {
+            return fetchJSON(url, { method: 'POST' });
+        }
+
+        // --- Auth ---
+
+        async function checkAuth() {
+            const status = await fetchJSON(`${API}/api/auth/status`);
+            if (status._error === '401' || status.authenticated === false) {
+                showAuthRequired();
+                return false;
+            }
+            showAuthed(status.method);
+            return true;
+        }
+
+        function showAuthRequired() {
+            const banner = document.getElementById('auth-banner');
+            const statusEl = document.getElementById('auth-status');
+            const logoutBtn = document.getElementById('logout-btn');
+            banner.classList.add('unauth');
+            statusEl.textContent = '⚠ Not authenticated — admin features require login';
+            logoutBtn.style.display = 'none';
+            document.getElementById('content').style.display = 'none';
+        }
+
+        function showAuthed(method) {
+            const banner = document.getElementById('auth-banner');
+            const statusEl = document.getElementById('auth-status');
+            const logoutBtn = document.getElementById('logout-btn');
+            banner.classList.remove('unauth');
+            statusEl.textContent = `✓ Authenticated (${method})`;
+            logoutBtn.style.display = method === 'session' ? 'inline-block' : 'none';
+            document.getElementById('content').style.display = 'block';
+        }
+
+        async function doLogout() {
+            await postJSON(`${API}/api/auth/logout`);
+            window.location.href = '/login';
+        }
+
+        // --- Status ---
 
         async function refreshStatus() {
             const [stats, integrations, qbStatus] = await Promise.all([
@@ -207,62 +318,97 @@
                 fetchJSON(`${API}/api/qbittorrent/status`),
             ]);
 
-            // Status grid
+            if (stats._error || integrations._error || qbStatus._error) return;
+
+            // Status grid — safe DOM construction
             const grid = document.getElementById('status-grid');
-            let html = '';
+            clearEl(grid);
 
             // UTP
-            html += `<div class="card"><h3>UTOPIA API</h3>`;
-            html += `<div class="stat"><span class="label">Status</span><span class="value"><span class="status-dot dot-${stats.utp ? 'green' : 'red'}"></span>${stats.utp ? 'Connected' : 'Error'}</span></div>`;
-            html += `<div class="stat"><span class="label">Requests</span><span class="value">${stats.utp?.request_count || 0}</span></div>`;
-            html += `<div class="stat"><span class="label">Errors</span><span class="value">${stats.utp?.error_count || 0}</span></div>`;
-            html += `</div>`;
+            grid.appendChild(buildStatusCard('UTOPIA API', stats.utp ? 'green' : 'red',
+                stats.utp ? 'Connected' : 'Error', [
+                    ['Requests', stats.utp?.request_count || 0],
+                    ['Errors', stats.utp?.error_count || 0],
+                ]));
 
             // Jellyfin
-            html += `<div class="card"><h3>Jellyfin</h3>`;
-            html += `<div class="stat"><span class="label">Status</span><span class="value"><span class="status-dot dot-green"></span>Connected</span></div>`;
-            html += `</div>`;
+            grid.appendChild(buildStatusCard('Jellyfin', 'green', 'Connected', []));
 
             // qBittorrent
-            html += `<div class="card"><h3>qBittorrent</h3>`;
-            html += `<div class="stat"><span class="label">Status</span><span class="value"><span class="status-dot dot-${qbStatus.available ? 'green' : 'red'}"></span>${qbStatus.available ? 'Connected' : 'Offline'}</span></div>`;
-            html += `<div class="stat"><span class="label">Version</span><span class="value">${qbStatus.version || '—'}</span></div>`;
-            html += `</div>`;
+            grid.appendChild(buildStatusCard('qBittorrent',
+                qbStatus.available ? 'green' : 'red',
+                qbStatus.available ? 'Connected' : 'Offline', [
+                    ['Version', qbStatus.version || '—'],
+                ]));
 
             // Integrations
             if (integrations.integrations) {
                 for (const i of integrations.integrations) {
                     const dot = i.available ? 'green' : (i.url ? 'red' : 'gray');
-                    html += `<div class="card"><h3>${i.name}</h3>`;
-                    html += `<div class="stat"><span class="label">Status</span><span class="value"><span class="status-dot dot-${dot}"></span>${i.available ? 'Available' : (i.url ? 'Error' : 'Disabled')}</span></div>`;
-                    if (i.version) html += `<div class="stat"><span class="label">Version</span><span class="value">${i.version}</span></div>`;
-                    if (i.url) html += `<div class="stat"><span class="label">URL</span><span class="value" style="font-size:0.75em;">${i.url}</span></div>`;
-                    html += `</div>`;
+                    const label = i.available ? 'Available' : (i.url ? 'Error' : 'Disabled');
+                    const extra = [];
+                    if (i.version) extra.push(['Version', i.version]);
+                    if (i.url) extra.push(['URL', i.url]);
+                    grid.appendChild(buildStatusCard(i.name, dot, label, extra));
                 }
             }
-            grid.innerHTML = html;
 
             // Stats grid
             const statsGrid = document.getElementById('stats-grid');
-            statsGrid.innerHTML = `
-                <div class="card"><h3>UTP API</h3>
-                    <div class="stat"><span class="label">Total Requests</span><span class="value">${stats.utp?.request_count || 0}</span></div>
-                    <div class="stat"><span class="label">Errors</span><span class="value">${stats.utp?.error_count || 0}</span></div>
-                </div>
-                <div class="card"><h3>Cache</h3>
-                    <div class="stat"><span class="label">Entries</span><span class="value">${stats.cache?.active || 0} / ${stats.cache?.total_entries || 0}</span></div>
-                    <div class="stat"><span class="label">Max</span><span class="value">${stats.cache?.max_entries || 0}</span></div>
-                    <div class="progress-bar"><div class="progress-fill" style="width: ${((stats.cache?.active || 0) / (stats.cache?.max_entries || 1)) * 100}%"></div></div>
-                </div>
-                <div class="card"><h3>qBittorrent</h3>
-                    <div class="stat"><span class="label">Enabled</span><span class="value">${stats.qbittorrent?.enabled ? 'Yes' : 'No'}</span></div>
-                    <div class="stat"><span class="label">Authenticated</span><span class="value">${stats.qbittorrent?.authenticated ? 'Yes' : 'No'}</span></div>
-                </div>
-                <div class="card"><h3>Timestamp</h3>
-                    <div class="stat"><span class="label">Last Update</span><span class="value" style="font-size:0.75em;">${stats.timestamp || '—'}</span></div>
-                </div>
-            `;
+            clearEl(statsGrid);
+
+            statsGrid.appendChild(buildStatusCard('UTP API', '', '', [
+                ['Total Requests', stats.utp?.request_count || 0],
+                ['Errors', stats.utp?.error_count || 0],
+            ]));
+
+            const cachePct = ((stats.cache?.active || 0) / (stats.cache?.max_entries || 1)) * 100;
+            const cacheCard = buildStatusCard('Cache', '', '', [
+                ['Entries', `${stats.cache?.active || 0} / ${stats.cache?.total_entries || 0}`],
+                ['Max', stats.cache?.max_entries || 0],
+            ]);
+            const bar = createEl('div', { className: 'progress-bar' });
+            bar.appendChild(createEl('div', { className: 'progress-fill', style: `width: ${cachePct}%` }));
+            cacheCard.appendChild(bar);
+            statsGrid.appendChild(cacheCard);
+
+            statsGrid.appendChild(buildStatusCard('qBittorrent', '', '', [
+                ['Enabled', stats.qbittorrent?.enabled ? 'Yes' : 'No'],
+                ['Authenticated', stats.qbittorrent?.authenticated ? 'Yes' : 'No'],
+            ]));
+
+            statsGrid.appendChild(buildStatusCard('Timestamp', '', '', [
+                ['Last Update', stats.timestamp || '—'],
+            ]));
         }
+
+        function buildStatusCard(title, dotColor, statusLabel, stats) {
+            const card = createEl('div', { className: 'card' });
+            card.appendChild(createEl('h3', { text: title }));
+
+            if (statusLabel) {
+                const stat = createEl('div', { className: 'stat' });
+                stat.appendChild(createEl('span', { className: 'label', text: 'Status' }));
+                const val = createEl('span', { className: 'value' });
+                if (dotColor) {
+                    const dot = createEl('span', { className: `status-dot dot-${dotColor}` });
+                    val.appendChild(dot);
+                }
+                val.appendChild(document.createTextNode(statusLabel));
+                stat.appendChild(val);
+                card.appendChild(stat);
+            }
+
+            for (const [label, value] of stats) {
+                const stat = createEl('div', { className: 'stat' });
+                stat.appendChild(createEl('span', { className: 'label', text: label }));
+                stat.appendChild(createEl('span', { className: 'value', text: String(value) }));
+                card.appendChild(stat);
+            }
+            return card;
+        }
+
+        // --- Tasks ---
 
         async function refreshTasks() {
             const [tasks, history] = await Promise.all([
@@ -270,102 +416,209 @@
                 fetchJSON(`${API}/api/tasks/history?limit=20`),
             ]);
 
-            const body = document.getElementById('tasks-body');
-            body.innerHTML = tasks.tasks.map(t => `
-                <tr>
-                    <td>${t.name}</td>
-                    <td>
-                        <label class="toggle">
-                            <input type="checkbox" ${t.enabled ? 'checked' : ''} onchange="toggleTask('${t.name}', this.checked)">
-                            <span class="slider"></span>
-                        </label>
-                    </td>
-                    <td>${t.interval}s</td>
-                    <td style="font-size:0.75em;">${t.last_run ? new Date(t.last_run).toLocaleString() : '—'}</td>
-                    <td>${t.run_count}</td>
-                    <td>${t.error_count}</td>
-                    <td>${t.last_success === true ? '<span style="color:var(--green)">✓</span>' : t.last_success === false ? '<span style="color:var(--red)">✗</span>' : '—'}</td>
-                    <td><button class="btn btn-sm" onclick="runTask('${t.name}')">Run</button></td>
-                </tr>
-            `).join('');
+            if (tasks._error || history._error) return;
 
+            // Tasks table — safe DOM construction
+            const body = document.getElementById('tasks-body');
+            clearEl(body);
+
+            if (!tasks.tasks || tasks.tasks.length === 0) {
+                body.appendChild(createEl('tr', { html: '<td colspan="8" style="color: var(--text-dim);">No tasks</td>' }));
+            } else {
+                for (const t of tasks.tasks) {
+                    const row = createEl('tr');
+
+                    row.appendChild(createEl('td', { text: t.name }));
+
+                    // Toggle
+                    const toggleCell = createEl('td');
+                    const label = createEl('label', { className: 'toggle' });
+                    const input = createEl('input', { attrs: { type: 'checkbox' } });
+                    if (t.enabled) input.checked = true;
+                    input.addEventListener('change', () => toggleTask(t.name, input.checked));
+                    label.appendChild(input);
+                    label.appendChild(createEl('span', { className: 'slider' }));
+                    toggleCell.appendChild(label);
+                    row.appendChild(toggleCell);
+
+                    row.appendChild(createEl('td', { text: t.interval + 's' }));
+                    row.appendChild(createEl('td', {
+                        text: t.last_run ? new Date(t.last_run).toLocaleString() : '—',
+                        style: 'font-size:0.75em;'
+                    }));
+                    row.appendChild(createEl('td', { text: String(t.run_count) }));
+                    row.appendChild(createEl('td', { text: String(t.error_count) }));
+
+                    // Status
+                    const statusCell = createEl('td');
+                    if (t.last_success === true) {
+                        statusCell.appendChild(createEl('span', { text: '✓', style: 'color:var(--green)' }));
+                    } else if (t.last_success === false) {
+                        statusCell.appendChild(createEl('span', { text: '✗', style: 'color:var(--red)' }));
+                    } else {
+                        statusCell.appendChild(createEl('span', { text: '—' }));
+                    }
+                    row.appendChild(statusCell);
+
+                    // Run button
+                    const actionCell = createEl('td');
+                    const btn = createEl('button', { className: 'btn btn-sm', text: 'Run' });
+                    btn.addEventListener('click', () => runTask(t.name));
+                    actionCell.appendChild(btn);
+                    row.appendChild(actionCell);
+
+                    body.appendChild(row);
+                }
+            }
+
+            // History table — safe DOM construction
             const histBody = document.getElementById('history-body');
-            histBody.innerHTML = history.history.map(h => `
-                <tr>
-                    <td>${h.task_name}</td>
-                    <td>${h.success ? '<span style="color:var(--green)">✓</span>' : '<span style="color:var(--red)">✗</span>'}</td>
-                    <td style="font-size:0.75em;">${new Date(h.started_at).toLocaleString()}</td>
-                    <td style="font-size:0.75em;">${new Date(h.finished_at).toLocaleString()}</td>
-                    <td style="font-size:0.75em; max-width:300px; overflow:hidden; text-overflow:ellipsis;">${JSON.stringify(h.details)}</td>
-                    <td style="font-size:0.75em; color:var(--red);">${h.error || ''}</td>
-                </tr>
-            `).join('');
+            clearEl(histBody);
+
+            if (!history.history || history.history.length === 0) {
+                histBody.appendChild(createEl('tr', { html: '<td colspan="6" style="color: var(--text-dim);">No history</td>' }));
+            } else {
+                for (const h of history.history) {
+                    const row = createEl('tr');
+
+                    row.appendChild(createEl('td', { text: h.task_name }));
+                    row.appendChild(createEl('td', {
+                        text: h.success ? '✓' : '✗',
+                        style: h.success ? 'color:var(--green)' : 'color:var(--red)'
+                    }));
+                    row.appendChild(createEl('td', {
+                        text: new Date(h.started_at).toLocaleString(),
+                        style: 'font-size:0.75em;'
+                    }));
+                    row.appendChild(createEl('td', {
+                        text: new Date(h.finished_at).toLocaleString(),
+                        style: 'font-size:0.75em;'
+                    }));
+                    row.appendChild(createEl('td', {
+                        text: JSON.stringify(h.details),
+                        style: 'font-size:0.75em; max-width:300px; overflow:hidden; text-overflow:ellipsis;'
+                    }));
+                    row.appendChild(createEl('td', {
+                        text: h.error || '',
+                        style: 'font-size:0.75em; color:var(--red);'
+                    }));
+
+                    histBody.appendChild(row);
+                }
+            }
         }
+
+        // --- Cache ---
 
         async function refreshCache() {
             const stats = await fetchJSON(`${API}/api/stats`);
+            if (stats._error) return;
+
             const card = document.getElementById('cache-card');
+            clearEl(card);
             const c = stats.cache;
-            card.innerHTML = `
-                <div class="stat"><span class="label">Total Entries</span><span class="value">${c?.total_entries || 0}</span></div>
-                <div class="stat"><span class="label">Active</span><span class="value">${c?.active || 0}</span></div>
-                <div class="stat"><span class="label">Expired</span><span class="value">${c?.expired || 0}</span></div>
-                <div class="stat"><span class="label">Max Entries</span><span class="value">${c?.max_entries || 0}</span></div>
-                <div class="progress-bar"><div class="progress-fill" style="width: ${((c?.active || 0) / (c?.max_entries || 1)) * 100}%"></div></div>
-            `;
+
+            const addStat = (label, value) => {
+                const stat = createEl('div', { className: 'stat' });
+                stat.appendChild(createEl('span', { className: 'label', text: label }));
+                stat.appendChild(createEl('span', { className: 'value', text: String(value) }));
+                card.appendChild(stat);
+            };
+
+            addStat('Total Entries', c?.total_entries || 0);
+            addStat('Active', c?.active || 0);
+            addStat('Expired', c?.expired || 0);
+            addStat('Max Entries', c?.max_entries || 0);
+
+            const pct = ((c?.active || 0) / (c?.max_entries || 1)) * 100;
+            const bar = createEl('div', { className: 'progress-bar' });
+            bar.appendChild(createEl('div', { className: 'progress-fill', style: `width: ${pct}%` }));
+            card.appendChild(bar);
         }
+
+        // --- Config ---
 
         async function refreshConfig() {
             const stats = await fetchJSON(`${API}/api/stats`);
+            if (stats._error) return;
+
             const card = document.getElementById('config-card');
-            let html = '';
-            const config = {
-                'UTP Base URL': 'https://utp.to',
-                'Jellyfin URL': '—',
-                'qBittorrent URL': stats.qbittorrent?.url || '—',
-                'qBittorrent Save Path': '—',
+            clearEl(card);
+
+            const addRow = (key, value, masked) => {
+                const row = createEl('div', { className: 'config-row' });
+                row.appendChild(createEl('span', { className: 'key', text: key }));
+                row.appendChild(createEl('span', {
+                    className: 'val' + (masked ? ' masked' : ''),
+                    text: String(value)
+                }));
+                card.appendChild(row);
             };
-            for (const [key, val] of Object.entries(config)) {
-                html += `<div class="config-row"><span class="key">${key}</span><span class="val">${val}</span></div>`;
-            }
-            // Integrations
+
+            addRow('UTP Base URL', 'https://utp.to');
+            addRow('qBittorrent URL', stats.qbittorrent?.url || '—');
+
             if (stats.integrations) {
                 for (const [name, info] of Object.entries(stats.integrations)) {
-                    html += `<div class="config-row"><span class="key">${name}</span><span class="val ${info.enabled ? '' : 'masked'}">${info.enabled ? info.url || 'Enabled' : 'Disabled'}</span></div>`;
+                    addRow(name, info.enabled ? (info.url || 'Enabled') : 'Disabled', !info.enabled);
                 }
             }
-            card.innerHTML = html;
         }
 
+        // --- Logs ---
+
         async function refreshLogs() {
-            // Fetch recent task history as a proxy for logs
             const history = await fetchJSON(`${API}/api/tasks/history?limit=50`);
+            if (history._error) return;
+
             const viewer = document.getElementById('log-viewer');
-            const lines = history.history.reverse().map(h => {
+            clearEl(viewer);
+
+            if (!history.history || history.history.length === 0) {
+                viewer.appendChild(createEl('div', { className: 'log-line', text: 'No log entries' }));
+                return;
+            }
+
+            for (const h of history.history.reverse()) {
                 const time = new Date(h.started_at).toLocaleTimeString();
                 const level = h.success ? 'INFO' : 'ERROR';
                 const cls = h.success ? 'log-info' : 'log-error';
-                const msg = h.success ? `Task '${h.task_name}' completed: ${JSON.stringify(h.details)}` : `Task '${h.task_name}' failed: ${h.error}`;
-                return `<div class="log-line ${cls}">[${time}] ${level}: ${msg}</div>`;
-            });
-            viewer.innerHTML = lines.join('') || '<div class="log-line">No log entries</div>';
+                const msg = h.success
+                    ? `Task '${h.task_name}' completed: ${JSON.stringify(h.details)}`
+                    : `Task '${h.task_name}' failed: ${h.error}`;
+
+                const line = createEl('div', { className: `log-line ${cls}` });
+                // Safe: all components are text
+                line.textContent = `[${time}] ${level}: ${msg}`;
+                viewer.appendChild(line);
+            }
         }
 
+        // --- Actions ---
+
         async function toggleTask(name, enabled) {
-            await fetchJSON(`${API}/api/tasks/${name}/toggle?enabled=${enabled}`);
+            await fetchJSON(`${API}/api/tasks/${name}/toggle?enabled=${enabled}`, { method: 'POST' });
             refreshTasks();
         }
 
         async function runTask(name) {
-            const result = await fetchJSON(`${API}/api/tasks/${name}/run`, { method: 'POST' });
-            alert(`${name}: ${result.success ? 'Success' : 'Failed: ' + (result.error || '')}`);
+            const result = await postJSON(`${API}/api/tasks/${name}/run`);
+            if (result._error) {
+                alert(`Error: ${result._error}`);
+            } else {
+                alert(`${name}: ${result.success ? 'Success' : 'Failed: ' + (result.error || '')}`);
+            }
             refreshTasks();
         }
 
         async function clearCache() {
             if (!confirm('Clear all cached data?')) return;
-            const result = await fetchJSON(`${API}/api/cache/clear`);
-            alert(`Cache cleared: ${result.active} entries remaining`);
+            const result = await postJSON(`${API}/api/cache/clear`);
+            if (result._error) {
+                alert(`Error: ${result._error}`);
+            } else {
+                alert(`Cache cleared: ${result.active} entries remaining`);
+            }
             refreshCache();
         }
 
@@ -374,9 +627,13 @@
                 fetchJSON(`${API}/api/stats`),
                 fetchJSON(`${API}/api/qbittorrent/status`),
             ]);
+            if (stats._error || qb._error) {
+                alert('Error checking connections');
+                return;
+            }
             const lines = [];
             lines.push(`UTOPIA: ${stats.utp?.request_count > 0 ? '✓ Connected' : '⚠ No requests yet'}`);
-            lines.push(`Jellyfin: ✓ Connected`);
+            lines.push(`Jellyfin: ${stats.jellyfin?.authenticated ? '✓ Connected' : '✗ Not authenticated'}`);
             lines.push(`qBittorrent: ${qb.available ? '✓ ' + qb.version : '✗ Offline'}`);
             alert(lines.join('\n'));
         }
@@ -385,19 +642,26 @@
             window.open(`${API}/api/stats`, '_blank');
         }
 
-        // Initial load
-        refreshStatus();
-        refreshTasks();
-        refreshCache();
-        refreshConfig();
-        refreshLogs();
+        // --- Initial load ---
 
-        // Auto-refresh every 30s
-        setInterval(() => {
-            refreshStatus();
-            refreshTasks();
-            refreshCache();
-        }, 30000);
+        async function init() {
+            const authed = await checkAuth();
+            if (authed) {
+                refreshStatus();
+                refreshTasks();
+                refreshCache();
+                refreshConfig();
+                refreshLogs();
+                // Auto-refresh every 30s
+                setInterval(() => {
+                    refreshStatus();
+                    refreshTasks();
+                    refreshCache();
+                }, 30000);
+            }
+        }
+
+        init();
     </script>
 </body>
 </html>

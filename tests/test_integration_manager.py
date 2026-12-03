@@ -6,6 +6,9 @@ from integration_manager import (
     IntegrationManager,
     RadarrIntegration,
     SonarrIntegration,
+    ProwlarrIntegration,
+    SeerrIntegration,
+    BazarrIntegration,
     NtfyIntegration,
     ServiceStatus,
 )
@@ -162,3 +165,153 @@ class TestIntegrationManager:
         assert len(statuses) == 6
         for s in statuses:
             assert s.available is False
+
+
+class TestSeerrIntegration:
+    async def test_check_status_success(self):
+        """Seerr should use /api/v1/status endpoint."""
+        s = SeerrIntegration("http://seerr:5055", "key")
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"version": "1.9.0"}
+        mock_resp.raise_for_status = MagicMock()
+        with patch.object(s._client, "get", new=AsyncMock(return_value=mock_resp)):
+            status = await s.check_status()
+        assert status.available is True
+        assert status.version == "1.9.0"
+
+    async def test_check_status_unauthorized(self):
+        """Seerr should report unauthorized separately from unavailable."""
+        s = SeerrIntegration("http://seerr:5055", "bad-key")
+        mock_resp = MagicMock()
+        mock_resp.status_code = 401
+        with patch.object(s._client, "get", new=AsyncMock(return_value=mock_resp)):
+            status = await s.check_status()
+        assert status.available is False
+        assert "Unauthorized" in (status.error or "")
+
+    async def test_check_status_timeout(self):
+        """Seerr should handle timeouts gracefully."""
+        s = SeerrIntegration("http://seerr:5055", "key")
+        with patch.object(
+            s._client, "get",
+            new=AsyncMock(side_effect=httpx.ReadTimeout("timeout")),
+        ):
+            status = await s.check_status()
+        assert status.available is False
+        assert "Timeout" in (status.error or "")
+
+    async def test_disabled_reports_unavailable(self):
+        """Disabled Seerr should not be reported as healthy."""
+        s = SeerrIntegration(None, None)
+        status = await s.check_status()
+        assert status.available is False
+
+
+class TestBazarrIntegration:
+    async def test_check_status_success(self):
+        """Bazarr should use /api/system/status endpoint."""
+        b = BazarrIntegration("http://bazarr:6767", "key")
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"data": {"bazarr_version": "1.4.3"}}
+        mock_resp.raise_for_status = MagicMock()
+        with patch.object(b._client, "get", new=AsyncMock(return_value=mock_resp)):
+            status = await b.check_status()
+        assert status.available is True
+        assert status.version == "1.4.3"
+
+    async def test_check_status_unauthorized(self):
+        b = BazarrIntegration("http://bazarr:6767", "bad-key")
+        mock_resp = MagicMock()
+        mock_resp.status_code = 401
+        with patch.object(b._client, "get", new=AsyncMock(return_value=mock_resp)):
+            status = await b.check_status()
+        assert status.available is False
+        assert "Unauthorized" in (status.error or "")
+
+    async def test_disabled_reports_unavailable(self):
+        b = BazarrIntegration(None, None)
+        status = await b.check_status()
+        assert status.available is False
+
+
+class TestNtfyCheckStatus:
+    async def test_check_status_available(self):
+        """ntfy should actually check reachability, not just report True."""
+        n = NtfyIntegration("https://ntfy.sh", "mytopic", None)
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        with patch.object(n._client, "get", new=AsyncMock(return_value=mock_resp)):
+            status = await n.check_status()
+        assert status.available is True
+
+    async def test_check_status_unavailable(self):
+        """ntfy should report unavailable when server is unreachable."""
+        n = NtfyIntegration("https://ntfy.sh", "mytopic", None)
+        with patch.object(
+            n._client, "get",
+            new=AsyncMock(side_effect=httpx.ConnectError("refused")),
+        ):
+            status = await n.check_status()
+        assert status.available is False
+        assert "Cannot reach" in (status.error or "")
+
+    async def test_check_status_timeout(self):
+        n = NtfyIntegration("https://ntfy.sh", "mytopic", None)
+        with patch.object(
+            n._client, "get",
+            new=AsyncMock(side_effect=httpx.ReadTimeout("timeout")),
+        ):
+            status = await n.check_status()
+        assert status.available is False
+        assert "Timeout" in (status.error or "")
+
+    async def test_disabled_reports_unavailable(self):
+        n = NtfyIntegration(None, None)
+        status = await n.check_status()
+        assert status.available is False
+
+
+class TestProwlarrIntegration:
+    async def test_check_status_success(self):
+        p = ProwlarrIntegration("http://prowlarr:9696", "key")
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {"version": "1.10.0"}
+        mock_resp.raise_for_status = MagicMock()
+        with patch.object(p._client, "get", new=AsyncMock(return_value=mock_resp)):
+            status = await p.check_status()
+        assert status.available is True
+        assert status.version == "1.10.0"
+
+    async def test_disabled_reports_unavailable(self):
+        p = ProwlarrIntegration(None, None)
+        status = await p.check_status()
+        assert status.available is False
+
+
+class TestDisabledVsUnhealthy:
+    """Ensure disabled integrations are never reported as healthy."""
+
+    async def test_all_disabled_not_healthy(self):
+        with patch.dict("os.environ", {}, clear=True):
+            m = IntegrationManager()
+        statuses = await m.check_all()
+        for s in statuses:
+            assert s.available is False
+            assert s.error is None or s.error != ""  # No false "healthy" state
+
+    async def test_enabled_but_unreachable(self):
+        """Enabled integrations that can't connect should report unavailable."""
+        with patch.dict("os.environ", {
+            "RADARR_URL": "http://radarr:7878",
+            "RADARR_API_KEY": "key",
+        }):
+            m = IntegrationManager()
+        with patch.object(
+            m.radarr._client, "get",
+            new=AsyncMock(side_effect=httpx.ConnectError("refused")),
+        ):
+            status = await m.radarr.check_status()
+        assert status.available is False
+        assert status.error is not None

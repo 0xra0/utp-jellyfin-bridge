@@ -1,4 +1,4 @@
-# UTP ↔ Jellyfin Bridge v2.0.0 — Architecture
+# UTP ↔ Jellyfin Bridge v2.0.1 — Architecture
 
 ## Overview
 

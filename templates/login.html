@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Login — UTP Bridge Admin</title>
+    <style>
+        :root {
+            --bg: #0f0f0f;
+            --card: #1a1a1a;
+            --accent: #aa3344;
+            --text: #e0e0e0;
+            --text-dim: #888;
+            --border: #333;
+        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: var(--bg);
+            color: var(--text);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+        }
+        .login-card {
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 32px;
+            width: 100%;
+            max-width: 360px;
+        }
+        h1 { font-size: 1.3em; margin-bottom: 5px; }
+        .subtitle { color: var(--text-dim); font-size: 0.8em; margin-bottom: 24px; }
+        .form-group { margin-bottom: 16px; }
+        label { display: block; font-size: 0.8em; color: var(--text-dim); margin-bottom: 6px; }
+        input[type="password"] {
+            width: 100%;
+            padding: 10px 12px;
+            background: #0a0a0a;
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            color: var(--text);
+            font-size: 0.9em;
+        }
+        input[type="password"]:focus { outline: none; border-color: var(--accent); }
+        .btn {
+            width: 100%;
+            background: var(--accent);
+            color: white;
+            padding: 10px;
+            border: none;
+            border-radius: 6px;
+            font-size: 0.9em;
+            cursor: pointer;
+        }
+        .btn:hover { background: #cc4455; }
+        .error {
+            color: #aa4444;
+            font-size: 0.8em;
+            margin-top: 12px;
+            display: none;
+        }
+        .back { display: block; text-align: center; margin-top: 16px; color: var(--text-dim); text-decoration: none; font-size: 0.8em; }
+    </style>
+</head>
+<body>
+    <div class="login-card">
+        <h1>🔐 Admin Login</h1>
+        <p class="subtitle">UTP ↔ Jellyfin Bridge</p>
+        <form id="login-form" onsubmit="return doLogin(event)">
+            <div class="form-group">
+                <label for="password">Password / API Key</label>
+                <input type="password" id="password" name="password" required autofocus>
+            </div>
+            <button type="submit" class="btn">Login</button>
+        </form>
+        <p class="error" id="error-msg"></p>
+        <a href="/" class="back">← Back to Library</a>
+    </div>
+    <script>
+        async function doLogin(event) {
+            event.preventDefault();
+            const password = document.getElementById('password').value;
+            const errorEl = document.getElementById('error-msg');
+            errorEl.style.display = 'none';
+            try {
+                const resp = await fetch('/api/auth/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ password: password }),
+                });
+                if (resp.ok) {
+                    window.location.href = '/admin';
+                } else {
+                    const data = await resp.json().catch(() => ({}));
+                    errorEl.textContent = data.detail || 'Login failed';
+                    errorEl.style.display = 'block';
+                }
+            } catch (e) {
+                errorEl.textContent = 'Connection error: ' + e.message;
+                errorEl.style.display = 'block';
+            }
+            return false;
+        }
+    </script>
+</body>
+</html>

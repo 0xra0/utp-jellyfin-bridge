@@ -5,11 +5,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from automation import AutomationTasks
 
 
-def _make_item(tmdb_id="123", name="Test Movie", item_type="Movie"):
+def _make_item(tmdb_id="123", name="Test Movie", item_type="Movie", path=None):
     item = MagicMock()
     item.tmdb_id = tmdb_id
     item.name = name
     item.type = item_type
+    item.path = path
     return item
 
 
@@ -120,8 +121,21 @@ class TestDetectNewReleases:
             side_effect=[Exception("API error"), [_make_torrent()]]
         )
         result = await automation.detect_new_releases()
-        assert result.success is True
+        assert result.success is True  # Partial failure still reports success
         assert result.details["errors"] == 1
+        assert result.details["partial_failure"] is True
+        assert result.error is not None  # Error message present
+
+    async def test_all_items_fail(self, automation):
+        """When all items fail, it's still a partial failure (not total crash)."""
+        item1 = _make_item(tmdb_id="123")
+        item2 = _make_item(tmdb_id="456", name="Other Movie")
+        automation.jf.get_library_items = AsyncMock(return_value=[item1, item2])
+        automation.utp.search_by_tmdb = AsyncMock(
+            side_effect=[Exception("API error"), Exception("API error")]
+        )
+        result = await automation.detect_new_releases()
+        assert result.details["errors"] == 2
 
 
 class TestCheckLibraryQuality:
@@ -142,12 +156,14 @@ class TestCheckLibraryQuality:
         assert result.details["potential_upgrades"] == 1
 
     async def test_quality_check_no_upgrades(self, automation):
-        item = _make_item()
+        # Item already has 2160p in its name — no upgrade from 1080p best
+        item = _make_item(name="Test Movie 2160p HDR")
         automation.jf.get_library_items = AsyncMock(return_value=[item])
 
         best = _make_torrent()
-        best.analysis.quality_score = 50  # Below threshold
+        best.analysis.quality_score = 50
         best.analysis.resolution = "1080p"
+        best.analysis.hdr = "SDR"
 
         automation.utp.search_by_tmdb = AsyncMock(return_value=[best])
         automation.search.get_best_release = MagicMock(return_value=best)
@@ -162,3 +178,99 @@ class TestCheckLibraryQuality:
         )
         result = await automation.check_library_quality()
         assert result.success is False
+
+    async def test_quality_check_hdr_upgrade(self, automation):
+        """Same resolution but HDR upgrade should be detected."""
+        item = _make_item(name="Test Movie 1080p")  # 1080p SDR
+        automation.jf.get_library_items = AsyncMock(return_value=[item])
+
+        best = _make_torrent(id="best", name="Movie.2024.1080p.HDR10")
+        best.analysis.quality_score = 75
+        best.analysis.resolution = "1080p"
+        best.analysis.hdr = "HDR10"
+
+        automation.utp.search_by_tmdb = AsyncMock(return_value=[best])
+        automation.search.get_best_release = MagicMock(return_value=best)
+
+        result = await automation.check_library_quality()
+        assert result.success is True
+        assert result.details["potential_upgrades"] == 1
+
+    async def test_quality_check_partial_failure(self, automation):
+        """Quality check should report partial failure when some items error."""
+        item1 = _make_item(tmdb_id="123")
+        item2 = _make_item(tmdb_id="456", name="Other Movie")
+        automation.jf.get_library_items = AsyncMock(return_value=[item1, item2])
+
+        best = _make_torrent()
+        best.analysis.quality_score = 50
+        best.analysis.resolution = "1080p"
+        best.analysis.hdr = "SDR"
+
+        automation.utp.search_by_tmdb = AsyncMock(
+            side_effect=[Exception("API error"), [best]]
+        )
+        automation.search.get_best_release = MagicMock(return_value=best)
+
+        result = await automation.check_library_quality()
+        assert result.details["errors"] == 1
+        assert result.details["partial_failure"] is True
+
+    def test_infer_item_quality_2160p(self, automation):
+        """Quality inference should detect 2160p from item name."""
+        item = _make_item(name="Test Movie 2160p UHD")
+        q = automation._infer_item_quality(item)
+        assert q["resolution"] == "2160p"
+
+    def test_infer_item_quality_1080p(self, automation):
+        item = _make_item(name="Test Movie 1080p BluRay")
+        q = automation._infer_item_quality(item)
+        assert q["resolution"] == "1080p"
+
+    def test_infer_item_quality_hdr(self, automation):
+        item = _make_item(name="Test Movie 2160p HDR10")
+        q = automation._infer_item_quality(item)
+        assert q["hdr"] == "HDR10"
+
+    def test_infer_item_quality_dolby_vision(self, automation):
+        item = _make_item(name="Test Movie 2160p DV")
+        q = automation._infer_item_quality(item)
+        assert q["hdr"] == "Dolby Vision"
+
+    def test_infer_item_quality_no_tags(self, automation):
+        item = _make_item(name="Test Movie")
+        q = automation._infer_item_quality(item)
+        assert q["resolution"] is None
+        assert q["hdr"] == "SDR"
+
+    def test_is_quality_upgrade_resolution(self, automation):
+        """Higher resolution should be an upgrade."""
+        current = {"resolution": "1080p", "hdr": "SDR"}
+        best = MagicMock()
+        best.resolution = "2160p"
+        best.hdr = "SDR"
+        assert automation._is_quality_upgrade(current, best) is True
+
+    def test_is_quality_upgrade_same_res_no_upgrade(self, automation):
+        """Same resolution and same HDR should not be an upgrade."""
+        current = {"resolution": "1080p", "hdr": "SDR"}
+        best = MagicMock()
+        best.resolution = "1080p"
+        best.hdr = "SDR"
+        assert automation._is_quality_upgrade(current, best) is False
+
+    def test_is_quality_upgrade_hdr(self, automation):
+        """Same resolution but HDR should be an upgrade."""
+        current = {"resolution": "2160p", "hdr": "SDR"}
+        best = MagicMock()
+        best.resolution = "2160p"
+        best.hdr = "HDR10"
+        assert automation._is_quality_upgrade(current, best) is True
+
+    def test_is_quality_upgrade_lower_res_no_upgrade(self, automation):
+        """Lower resolution should not be an upgrade."""
+        current = {"resolution": "2160p", "hdr": "HDR10"}
+        best = MagicMock()
+        best.resolution = "1080p"
+        best.hdr = "SDR"
+        assert automation._is_quality_upgrade(current, best) is False

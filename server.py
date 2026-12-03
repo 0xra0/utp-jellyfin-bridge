@@ -4,13 +4,16 @@ FastAPI web server bridging Jellyfin and utp.to.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import os
+import secrets
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request, Query, Depends, HTTPException, Security
+from fastapi import FastAPI, Request, Query, Depends, HTTPException, Security, Cookie
 from fastapi.security import APIKeyHeader
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
@@ -43,14 +46,22 @@ JF_PASS = os.getenv("JELLYFIN_PASSWORD", "")
 BRIDGE_HOST = os.getenv("BRIDGE_HOST", "0.0.0.0")
 BRIDGE_PORT = int(os.getenv("BRIDGE_PORT", "8504"))
 
-# qBittorrent
-QB_URL = os.getenv("QBITTORRENT_URL", "http://127.0.0.1:8082")
-QB_USER = os.getenv("QBITTORRENT_USERNAME", "admin")
-QB_PASS = os.getenv("QBITTORRENT_PASSWORD", "adminadmin")
+# qBittorrent — credentials must be set explicitly, no insecure defaults
+QB_URL = os.getenv("QBITTORRENT_URL", "http://qbittorrent:8082")
+QB_USER = os.getenv("QBITTORRENT_USERNAME", "")
+QB_PASS = os.getenv("QBITTORRENT_PASSWORD", "")
 QB_SAVE_PATH = os.getenv("QBITTORRENT_SAVE_PATH", "/data/Movies")
 
-# Admin API key — if set, admin/mutation endpoints require it
+# Admin API key — required for all admin/mutation/sensitive endpoints.
+# When unset, admin features are only accessible from loopback (127.0.0.1/::1).
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "")
+
+# Admin password for web panel login (session-based auth).
+# If not set, the web admin panel uses ADMIN_API_KEY for login.
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
+
+# Session lifetime in seconds (default 12 hours)
+SESSION_LIFETIME = int(os.getenv("SESSION_LIFETIME", "43200"))
 
 # CORS (if needed for external dashboards)
 CORS_ORIGINS = [
@@ -127,7 +138,7 @@ async def lifespan(app: FastAPI):
     logger.info("Bridge stopped")
 
 
-app = FastAPI(title="UTP ↔ Jellyfin Bridge", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="UTP ↔ Jellyfin Bridge", version="2.0.1", lifespan=lifespan)
 templates = Jinja2Templates(directory="templates")
 
 # Optional CORS
@@ -143,17 +154,98 @@ if CORS_ORIGINS:
 # API key header for admin endpoints
 _api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
+# In-memory session store: session_token -> expiry timestamp
+# (cleared on restart, which is acceptable for session cookies)
+_sessions: dict[str, float] = {}
 
-def require_admin(api_key: str = Security(_api_key_header)):
-    """Dependency that enforces admin API key on mutation endpoints.
 
-    If ADMIN_API_KEY is not configured, the endpoint is unprotected
-    (suitable for local-only deployments).  When it is set, requests
-    must include ``X-API-Key: <key>``.
-    """
-    if ADMIN_API_KEY and api_key != ADMIN_API_KEY:
-        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+def _is_loopback(request: Request) -> bool:
+    """Check if the request originates from a loopback address."""
+    client = request.client
+    if not client or not client.host:
+        return False
+    host = client.host
+    return host in ("127.0.0.1", "::1", "localhost")
+
+
+def _check_api_key(api_key: str | None) -> bool:
+    """Constant-time comparison of API key."""
+    if not ADMIN_API_KEY:
+        return False
+    if not api_key:
+        return False
+    return hmac.compare_digest(api_key, ADMIN_API_KEY)
+
+
+def _check_session(session_token: str | None) -> bool:
+    """Validate a session token and clean up expired sessions."""
+    if not session_token:
+        return False
+    expiry = _sessions.get(session_token)
+    if expiry is None:
+        return False
+    if time.time() > expiry:
+        _sessions.pop(session_token, None)
+        return False
     return True
+
+
+def _is_https(request: Request) -> bool:
+    """Detect HTTPS, including behind a reverse proxy."""
+    if request.url.scheme == "https":
+        return True
+    forwarded_proto = request.headers.get("x-forwarded-proto", "")
+    return forwarded_proto.lower() == "https"
+
+
+def require_admin(
+    request: Request,
+    api_key: str = Security(_api_key_header),
+    session: str | None = Cookie(None, alias="utp_admin_session"),
+):
+    """Dependency that enforces authentication on admin endpoints.
+
+    Authentication is accepted via:
+    1. ``X-API-Key`` header matching ``ADMIN_API_KEY`` (programmatic access)
+    2. ``utp_admin_session`` cookie from web panel login (browser access)
+
+    Fail-secure: if ``ADMIN_API_KEY`` is not configured, admin endpoints
+    are only accessible from loopback addresses (local development).
+    Remote requests with no key configured are rejected with 401.
+    """
+    # API key auth (programmatic)
+    if _check_api_key(api_key):
+        return {"method": "api_key"}
+
+    # Session cookie auth (web panel)
+    if _check_session(session):
+        return {"method": "session"}
+
+    # No credentials provided — allow only from loopback if no key configured
+    if not ADMIN_API_KEY and _is_loopback(request):
+        return {"method": "loopback"}
+
+    # Fail-secure: reject all other requests
+    raise HTTPException(status_code=401, detail="Authentication required")
+
+
+def require_admin_or_loopback(
+    request: Request,
+    api_key: str = Security(_api_key_header),
+    session: str | None = Cookie(None, alias="utp_admin_session"),
+):
+    """Dependency for sensitive GET endpoints (stats, tasks, torrents list).
+
+    Same as require_admin but also allows unauthenticated loopback access
+    for local development convenience.
+    """
+    if _check_api_key(api_key):
+        return {"method": "api_key"}
+    if _check_session(session):
+        return {"method": "session"}
+    if _is_loopback(request):
+        return {"method": "loopback"}
+    raise HTTPException(status_code=401, detail="Authentication required")
 
 
 # --- Web UI ---
@@ -180,6 +272,85 @@ async def index(request: Request):
 async def admin(request: Request):
     """Admin panel: settings, monitoring, logs, task queue, cache management."""
     return templates.TemplateResponse(request, "admin.html", {})
+
+
+@app.get("/login", response_class=HTMLResponse)
+async def login_page(request: Request):
+    """Login page for the admin panel."""
+    return templates.TemplateResponse(request, "login.html", {})
+
+
+@app.post("/api/auth/login")
+async def api_login(request: Request, password: str = Query(None), api_key: str = Query(None)):
+    """Authenticate and create a session cookie for the admin panel.
+
+    Accepts either ADMIN_PASSWORD or ADMIN_API_KEY as the credential.
+    Returns a session cookie (HttpOnly, SameSite=Strict, Secure if HTTPS).
+    """
+    credential = password or api_key
+    if not credential:
+        # Also accept JSON body
+        try:
+            body = await request.json()
+            credential = body.get("password") or body.get("api_key")
+        except Exception:
+            pass
+
+    authenticated = False
+    if ADMIN_PASSWORD and credential and hmac.compare_digest(credential, ADMIN_PASSWORD):
+        authenticated = True
+    elif ADMIN_API_KEY and credential and hmac.compare_digest(credential, ADMIN_API_KEY):
+        authenticated = True
+    elif not ADMIN_API_KEY and not ADMIN_PASSWORD and _is_loopback(request):
+        # Local development: no credentials needed from loopback
+        authenticated = True
+
+    if not authenticated:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    token = secrets.token_urlsafe(32)
+    _sessions[token] = time.time() + SESSION_LIFETIME
+
+    secure = _is_https(request)
+    response = JSONResponse({"success": True})
+    response.set_cookie(
+        key="utp_admin_session",
+        value=token,
+        max_age=SESSION_LIFETIME,
+        httponly=True,
+        samesite="strict",
+        secure=secure,
+        path="/",
+    )
+    return response
+
+
+@app.post("/api/auth/logout")
+async def api_logout(
+    session: str | None = Cookie(None, alias="utp_admin_session"),
+):
+    """Destroy the admin session."""
+    if session:
+        _sessions.pop(session, None)
+    response = JSONResponse({"success": True})
+    response.delete_cookie("utp_admin_session", path="/")
+    return response
+
+
+@app.get("/api/auth/status")
+async def api_auth_status(
+    request: Request,
+    api_key: str = Security(_api_key_header),
+    session: str | None = Cookie(None, alias="utp_admin_session"),
+):
+    """Check if the current request is authenticated."""
+    if _check_api_key(api_key):
+        return {"authenticated": True, "method": "api_key"}
+    if _check_session(session):
+        return {"authenticated": True, "method": "session"}
+    if not ADMIN_API_KEY and not ADMIN_PASSWORD and _is_loopback(request):
+        return {"authenticated": True, "method": "loopback"}
+    return {"authenticated": False}
 
 
 @app.get("/search/{item_id}", response_class=HTMLResponse)
@@ -530,7 +701,7 @@ async def api_best_release(tmdb_id: int, tmdb_type: str = Query("movie")):
 # --- qBittorrent ---
 
 @app.get("/api/qbittorrent/status")
-async def api_qb_status():
+async def api_qb_status(_auth=Depends(require_admin_or_loopback)):
     """Check qBittorrent connection status."""
     version = await qb.get_version()
     return JSONResponse({
@@ -541,7 +712,10 @@ async def api_qb_status():
 
 
 @app.get("/api/qbittorrent/torrents")
-async def api_qb_torrents(category: str | None = Query(None)):
+async def api_qb_torrents(
+    category: str | None = Query(None),
+    _auth=Depends(require_admin_or_loopback),
+):
     """List torrents in qBittorrent."""
     torrents = await qb.get_torrents(category=category)
     return JSONResponse({
@@ -602,7 +776,7 @@ async def api_qb_download(
 # --- Integrations ---
 
 @app.get("/api/integrations")
-async def api_integrations():
+async def api_integrations(_auth=Depends(require_admin_or_loopback)):
     """Check status of all integrations."""
     statuses = await integrations.check_all()
     return JSONResponse({
@@ -699,13 +873,16 @@ async def api_notify(
 # --- Task scheduler ---
 
 @app.get("/api/tasks")
-async def api_tasks():
+async def api_tasks(_auth=Depends(require_admin_or_loopback)):
     """List all scheduled tasks and their status."""
     return JSONResponse({"tasks": scheduler.list_tasks()})
 
 
 @app.get("/api/tasks/history")
-async def api_tasks_history(limit: int = Query(20, ge=1, le=100)):
+async def api_tasks_history(
+    limit: int = Query(20, ge=1, le=100),
+    _auth=Depends(require_admin_or_loopback),
+):
     """Get task execution history."""
     return JSONResponse({"history": scheduler.get_history(limit)})
 
@@ -754,11 +931,11 @@ async def img_proxy(url: str):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "version": "2.0.0"}
+    return {"status": "ok", "version": "2.0.1"}
 
 
 @app.get("/api/stats")
-async def api_stats():
+async def api_stats(_auth=Depends(require_admin_or_loopback)):
     """API usage statistics."""
     return JSONResponse(
         {

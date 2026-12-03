@@ -25,10 +25,14 @@ services:
     volumes:
       - qbittorrent-config:/config
       - media-data:/data
-    ports:
-      - "8082:8082"
-      - "60956:60956"
-      - "60956:60956/udp"
+    # Do NOT expose the WebUI publicly by default.
+    # The bridge communicates with qBittorrent over the internal Docker network.
+    # Uncomment the ports below only if you need external WebUI access,
+    # and ensure you change the default credentials first.
+    # ports:
+    #   - "127.0.0.1:8082:8082"
+    #   - "60956:60956"
+    #   - "60956:60956/udp"
     networks:
       - media-net
 

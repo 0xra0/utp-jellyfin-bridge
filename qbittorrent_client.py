@@ -55,9 +55,9 @@ class QBittorrentClient:
 
     def __init__(
         self,
-        url: str = "http://127.0.0.1:8082",
-        username: str = "admin",
-        password: str = "adminadmin",
+        url: str = "http://qbittorrent:8082",
+        username: str = "",
+        password: str = "",
         timeout: float = 15.0,
     ):
         self.url = url.rstrip("/")
@@ -168,14 +168,14 @@ class QBittorrentClient:
     async def add_torrent_from_url(
         self,
         download_url: str,
-        save_path: str = "/data/Movies",
+        save_path: str = "",
         category: str = "utp-bridge",
         paused: bool = False,
     ) -> bool:
         """Add a torrent from a download URL (e.g., utp.to download link)."""
         return await self.add_torrent(
             urls=download_url,
-            save_path=save_path,
+            save_path=save_path or None,
             category=category,
             paused=paused,
         )

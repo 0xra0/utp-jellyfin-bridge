@@ -166,7 +166,11 @@ class ProwlarrIntegration(BaseIntegration):
 
 
 class SeerrIntegration(BaseIntegration):
-    """Seerr request management integration."""
+    """Seerr request management integration.
+
+    Uses /api/v1/status for health checks (Seerr-specific endpoint,
+    not the /api/v3/system/status used by *arr services).
+    """
 
     def __init__(self, url: str | None, api_key: str | None):
         super().__init__(url, api_key, "Seerr")
@@ -174,23 +178,46 @@ class SeerrIntegration(BaseIntegration):
     async def get_requests(self) -> list[dict]:
         return await self._get("/api/v1/request") or []
 
-    async def get_status(self) -> ServiceStatus:
+    async def check_status(self) -> ServiceStatus:
+        """Check Seerr status using its dedicated /api/v1/status endpoint."""
         if not self.enabled:
             return ServiceStatus(name=self.name, available=False)
-        result = await self._get("/api/v1/status")
-        if result:
+        try:
+            resp = await self._client.get("/api/v1/status")
+            if resp.status_code == 401:
+                return ServiceStatus(
+                    name=self.name, available=False, url=self.url,
+                    error="Unauthorized — check API key",
+                )
+            if resp.status_code == 404:
+                return ServiceStatus(
+                    name=self.name, available=False, url=self.url,
+                    error="Status endpoint not found",
+                )
+            resp.raise_for_status()
+            data = resp.json()
             return ServiceStatus(
                 name=self.name, available=True, url=self.url,
-                version=result.get("version"),
+                version=data.get("version"),
             )
-        return ServiceStatus(
-            name=self.name, available=False, url=self.url,
-            error="Cannot reach API",
-        )
+        except httpx.TimeoutException:
+            return ServiceStatus(
+                name=self.name, available=False, url=self.url,
+                error="Timeout",
+            )
+        except httpx.HTTPError as e:
+            logger.warning("Seerr status check failed: %s", e)
+            return ServiceStatus(
+                name=self.name, available=False, url=self.url,
+                error="Cannot reach API",
+            )
 
 
 class BazarrIntegration(BaseIntegration):
-    """Bazarr subtitle management integration."""
+    """Bazarr subtitle management integration.
+
+    Bazarr API v1 uses /api/subtitles and /api/episodes/subtitles/missing.
+    """
 
     def __init__(self, url: str | None, api_key: str | None):
         super().__init__(url, api_key, "Bazarr")
@@ -205,6 +232,35 @@ class BazarrIntegration(BaseIntegration):
     async def get_missing_subtitles(self) -> list[dict]:
         result = await self._get("/api/episodes/subtitles/missing")
         return result.get("data", []) if isinstance(result, dict) else (result or [])
+
+    async def check_status(self) -> ServiceStatus:
+        """Check Bazarr status using /api/system/status."""
+        if not self.enabled:
+            return ServiceStatus(name=self.name, available=False)
+        try:
+            resp = await self._client.get("/api/system/status")
+            if resp.status_code == 401:
+                return ServiceStatus(
+                    name=self.name, available=False, url=self.url,
+                    error="Unauthorized — check API key",
+                )
+            resp.raise_for_status()
+            data = resp.json()
+            return ServiceStatus(
+                name=self.name, available=True, url=self.url,
+                version=data.get("data", {}).get("bazarr_version") if isinstance(data, dict) else None,
+            )
+        except httpx.TimeoutException:
+            return ServiceStatus(
+                name=self.name, available=False, url=self.url,
+                error="Timeout",
+            )
+        except httpx.HTTPError as e:
+            logger.warning("Bazarr status check failed: %s", e)
+            return ServiceStatus(
+                name=self.name, available=False, url=self.url,
+                error="Cannot reach API",
+            )
 
 
 class NtfyIntegration:
@@ -251,11 +307,35 @@ class NtfyIntegration:
             return False
 
     async def check_status(self) -> ServiceStatus:
+        """Check ntfy by sending a lightweight request to the topic.
+
+        ntfy has no dedicated health endpoint, so we do a GET on the
+        topic which returns 200 if the server is reachable.
+        """
         if not self.enabled:
             return ServiceStatus(name=self.name, available=False)
-        return ServiceStatus(
-            name=self.name, available=True, url=self.url,
-        )
+        try:
+            resp = await self._client.get(f"{self.url}/{self.topic}/json")
+            if resp.status_code in (200, 400):
+                # 200 = ok, 400 = bad params but server is up
+                return ServiceStatus(
+                    name=self.name, available=True, url=self.url,
+                )
+            return ServiceStatus(
+                name=self.name, available=False, url=self.url,
+                error=f"HTTP {resp.status_code}",
+            )
+        except httpx.TimeoutException:
+            return ServiceStatus(
+                name=self.name, available=False, url=self.url,
+                error="Timeout",
+            )
+        except httpx.HTTPError as e:
+            logger.warning("ntfy status check failed: %s", e)
+            return ServiceStatus(
+                name=self.name, available=False, url=self.url,
+                error="Cannot reach server",
+            )
 
 
 class IntegrationManager:

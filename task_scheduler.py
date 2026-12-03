@@ -46,6 +46,8 @@ class TaskScheduler:
         self._running = False
         self._history: list[TaskResult] = []
         self._max_history = 100
+        # Track currently-executing tasks to prevent overlap
+        self._executing: set[str] = set()
 
     def register(
         self,
@@ -141,10 +143,22 @@ class TaskScheduler:
         logger.info("Task scheduler stopped")
 
     async def run_now(self, name: str) -> TaskResult | None:
-        """Manually trigger a task immediately."""
+        """Manually trigger a task immediately.
+
+        Returns None if the task is not found or already running (overlap prevention).
+        """
         task = self._tasks.get(name)
         if not task:
             return None
+        if name in self._executing:
+            logger.info("Task '%s' is already running, skipping manual trigger", name)
+            return TaskResult(
+                task_name=name,
+                success=False,
+                started_at=datetime.now(timezone.utc).isoformat(),
+                finished_at=datetime.now(timezone.utc).isoformat(),
+                error="Task is already running",
+            )
         return await self._execute(task)
 
     async def _run_loop(self, task: TaskDefinition):
@@ -159,7 +173,22 @@ class TaskScheduler:
             await asyncio.sleep(task.interval)
 
     async def _execute(self, task: TaskDefinition) -> TaskResult:
-        """Execute a single task run."""
+        """Execute a single task run.
+
+        Prevents overlapping executions of the same task.
+        """
+        # Overlap prevention
+        if task.name in self._executing:
+            logger.info("Task '%s' is already running, skipping", task.name)
+            return TaskResult(
+                task_name=task.name,
+                success=False,
+                started_at=datetime.now(timezone.utc).isoformat(),
+                finished_at=datetime.now(timezone.utc).isoformat(),
+                error="Task is already running (overlap prevention)",
+            )
+
+        self._executing.add(task.name)
         task.last_run = datetime.now(timezone.utc)
         started = datetime.now(timezone.utc)
         result: TaskResult
@@ -168,6 +197,18 @@ class TaskScheduler:
             task.run_count += 1
             if not result.success:
                 task.error_count += 1
+        except asyncio.CancelledError:
+            logger.info("Task '%s' was cancelled", task.name)
+            result = TaskResult(
+                task_name=task.name,
+                success=False,
+                started_at=started.isoformat(),
+                finished_at=datetime.now(timezone.utc).isoformat(),
+                error="Task cancelled",
+            )
+            task.run_count += 1
+            task.error_count += 1
+            raise  # Re-raise so the runner loop can break
         except Exception as e:
             task.run_count += 1
             task.error_count += 1
@@ -179,6 +220,8 @@ class TaskScheduler:
                 error=str(e),
             )
             logger.error("Task '%s' failed: %s", task.name, e)
+        finally:
+            self._executing.discard(task.name)
 
         task.last_result = result
         self._history.append(result)
