@@ -51,8 +51,12 @@ _SEASON_RANGE_RE = re.compile(
     re.IGNORECASE,
 )
 _COMPLETE_SERIES_RE = re.compile(
-    r"\b(?:complete|full)\b.{0,30}\bser(?:ies)?\b|"
-    r"\bser(?:ies)?\b.{0,30}\b(?:complete|full)\b",
+    # Only separators may sit between the markers: arbitrary words such as
+    # "Complete Ultimate Edition Series" must not imply series coverage.
+    # Use explicit lookarounds rather than \b because '_' is a word character
+    # and would otherwise break underscore-separated release names.
+    r"(?<![a-z0-9])(?:complete|full)[ ._\-]+ser(?:ies)?(?![a-z0-9])|"
+    r"(?<![a-z0-9])ser(?:ies)?[ ._\-]+(?:complete|full)(?![a-z0-9])",
     re.IGNORECASE,
 )
 

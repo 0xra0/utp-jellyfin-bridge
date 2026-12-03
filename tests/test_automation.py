@@ -3,6 +3,7 @@ import pytest
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 from automation import AutomationTasks
+from tests.test_torrent_search import make_torrent
 
 
 def _make_item(tmdb_id="123", name="Test Movie", item_type="Movie", path=None):
@@ -783,6 +784,35 @@ class TestReleaseCoverageClassification:
         # "Complete" without "Series"/"Full Series" must not upgrade a
         # season range to whole-series coverage.
         assert self._coverage("Show.Complete.S01-S03.2160p") == "season_range"
+        assert self._coverage("Show.Complete.2160p") == "unknown"
+
+    def test_valid_complete_series_separators(self):
+        # Spaces, dots, underscores and hyphens are all legitimate separators.
+        assert self._coverage("Show Complete Series 2160p") == "series"
+        assert self._coverage("Show.Complete.Series.2160p") == "series"
+        assert self._coverage("Show_Complete_Series_2160p") == "series"
+        assert self._coverage("Show-Complete-Series-2160p") == "series"
+
+    def test_valid_full_series_separators(self):
+        assert self._coverage("Show Full Series 1080p") == "series"
+        assert self._coverage("Show.Full.Series.1080p") == "series"
+        assert self._coverage("Show_Full_Series_1080p") == "series"
+        assert self._coverage("Show-Full-Series-1080p") == "series"
+
+    def test_series_before_marker_also_recognized(self):
+        assert self._coverage("Show.Series.Complete.2160p") == "series"
+        assert self._coverage("Show.Series_Full.2160p") == "series"
+
+    def test_unrelated_words_between_markers_are_ambiguous(self):
+        # Arbitrary words or long character runs between the markers must
+        # never establish complete-series coverage.
+        assert self._coverage("Show.Complete Ultimate Edition Series.2160p") == "unknown"
+        assert self._coverage("Show.Complete.2024.BluRay.Series.2160p") == "unknown"
+        assert self._coverage("Show.Complete.Extras.Collection.Series.2160p") == "unknown"
+
+    def test_marker_precedence_over_season_and_episode(self):
+        assert self._coverage("Show.S01-S03.Complete.Series.2160p") == "series"
+        assert self._coverage("Show.S01E03.Full.Series.2160p") == "series"
 
 
 class TestSeriesCandidateSelection:
@@ -875,3 +905,71 @@ class TestSeriesCandidateSelection:
         result = await automation.check_library_quality()
         assert selector.call_args.args[0] == [best]
         assert result.details["potential_upgrades"] == 1
+
+
+class TestRealSeriesSelectionPipeline:
+    """Exercise the actual get_best_release() through the automation path."""
+
+    @staticmethod
+    def _torrent(id, name, resolution, quality_score, seeders=10):
+        """Build a realistic Torrent like the application's API client does."""
+        t = make_torrent(
+            id=id, name=name, resolution=resolution, seeders=seeders,
+            freeleech="0", size=4_000_000_000,
+        )
+        t.analysis.quality_score = quality_score
+        t.analysis.resolution = resolution
+        return t
+
+    async def test_real_selector_ignores_high_scoring_episode(self, automation):
+        from torrent_search import TorrentSearch
+
+        episode = self._torrent(
+            "ep1", "Show.S01E03.2160p", "2160p", quality_score=100, seeders=999,
+        )
+        lower = self._torrent(
+            "s1", "Show.Complete.Series.1080p", "1080p", quality_score=70,
+        )
+        higher = self._torrent(
+            "s2", "Show.Complete.Series.2160p", "2160p", quality_score=90,
+        )
+
+        series = MagicMock()
+        series.tmdb_id = "77"
+        series.name = "Show"
+        series.type = "Series"
+        series.path = "/series/Show"
+        series.media_streams = []
+        automation.jf.get_library_items = AsyncMock(return_value=[series])
+        automation.jf.get_episodes = AsyncMock(return_value=[{
+            "Id": "ep", "Name": "Ep", "Type": "Episode",
+            "MediaStreams": [{
+                "Type": "Video", "Width": 1920, "Height": 1080,
+                "VideoRangeType": "SDR",
+            }],
+        }])
+        automation.utp.search_by_tmdb = AsyncMock(
+            return_value=[episode, lower, higher]
+        )
+        # Real selector, not a mocked return value. Spy on the call to
+        # confirm the ineligible episode is excluded before selection.
+        automation.search = TorrentSearch(automation.utp)
+        real_selector = automation.search.get_best_release
+        spy = MagicMock(side_effect=real_selector)
+        automation.search.get_best_release = spy
+
+        result = await automation.check_library_quality()
+
+        assert spy.call_count == 1
+        passed = spy.call_args.args[0]
+        assert episode not in passed
+        assert set(passed) == {lower, higher}
+
+        assert result.details["potential_upgrades"] == 1
+        chosen = result.details["upgrades"][0]
+        assert chosen["best_available"] == higher.name
+        assert chosen["quality_score"] == 90
+        assert chosen["resolution"] == "2160p"
+        # The ineligible episode must not appear anywhere in the result.
+        assert all(u["best_available"] != episode.name
+                   for u in result.details["upgrades"])
