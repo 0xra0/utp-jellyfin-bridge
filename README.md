@@ -1,4 +1,4 @@
-# UTP ↔ Jellyfin Bridge v2.0.2
+# UTP ↔ Jellyfin Bridge v2.0.3
 
 A bridge between Jellyfin and the utp.to (UNIT3D) tracker, providing advanced torrent search, release comparison, quality analysis, qBittorrent integration, and automated monitoring.
 
@@ -128,8 +128,9 @@ All configuration is via environment variables (`.env` file):
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ADMIN_API_KEY` | — | API key for admin/mutation endpoints (X-API-Key header) |
-| `ADMIN_PASSWORD` | — | Password for web panel login (falls back to ADMIN_API_KEY) |
+| `ADMIN_API_KEY` | — | API key for admin/mutation endpoints (X-API-Key header). Placeholder/example values are rejected; generate one with `openssl rand -hex 32` |
+| `ADMIN_PASSWORD` | — | Password for web panel login (falls back to ADMIN_API_KEY). Placeholder values are rejected |
+| `PUBLIC_READ_ACCESS` | `false` | When `false`, library/torrent/search metadata endpoints also require auth; set `true` to allow anonymous read-only access |
 | `SESSION_LIFETIME` | `43200` | Session lifetime in seconds (default: 12 hours) |
 | `LOGIN_RATE_LIMIT` | `10` | Failed login attempts allowed per client within the window |
 | `LOGIN_RATE_WINDOW` | `300` | Login rate-limit window (seconds) |
@@ -193,11 +194,13 @@ The bridge uses a dual authentication mechanism:
 
 2. **Session Cookie (web admin panel):** Log in at `/login` with `ADMIN_PASSWORD` (or `ADMIN_API_KEY` if no password is set). The server creates an HttpOnly, SameSite=Strict session cookie. Used for browser-based admin panel access.
 
-**Fail-secure:** All sensitive endpoints require valid credentials. There is **no implicit loopback bypass** — a local reverse proxy would otherwise make every request appear to originate from 127.0.0.1 and bypass authentication. For local development without credentials, set `DEV_ALLOW_LOOPBACK=true` explicitly; this only applies when both `ADMIN_API_KEY` and `ADMIN_PASSWORD` are empty and the TCP connection really comes from 127.0.0.1/::1. Never enable it in production.
+**Fail-secure:** All sensitive endpoints require valid credentials. There is **no implicit loopback bypass** — a local reverse proxy would otherwise make every request appear to originate from 127.0.0.1 and bypass authentication. For local development without credentials, set `DEV_ALLOW_LOOPBACK=true` explicitly; this only applies when both `ADMIN_API_KEY` and `ADMIN_PASSWORD` are empty and the TCP connection really comes from 127.0.0.1/::1. Never enable it in production. Known placeholder secrets (e.g. `change-me-*`, `admin`, `password`) are rejected everywhere, so copying `.env.example` unchanged can never grant administrator access. If no valid credentials are configured and dev loopback is off, the admin panel and API are simply inaccessible.
 
-**Reverse proxies:** Forwarded headers (`X-Forwarded-For`, `X-Real-IP`) are never used for authentication. Only `X-Forwarded-Proto` from an address listed in `TRUSTED_PROXY_HOSTS` is used, and only to decide whether login cookies should carry the `Secure` flag. Configure the proxy to pass `X-Forwarded-Proto: https` when TLS terminates there.
+**Public read access:** By default (`PUBLIC_READ_ACCESS=false`) the library browser, search pages, comparison pages, and JSON read APIs also require authentication. Set `PUBLIC_READ_ACCESS=true` only if you intentionally want anonymous read-only access to library and release metadata. Admin and mutation endpoints always require authentication regardless of this setting; `/health`, `/login`, and the login page stay public.
 
-**Login security:** Credentials are accepted only in the POST body (JSON or form) — never in the query string. Comparisons are constant-time; credentials and tokens are never logged. Failed attempts are rate-limited per client (`LOGIN_RATE_LIMIT` / `LOGIN_RATE_WINDOW`, HTTP 429 when exceeded). Sessions expire per `SESSION_LIFETIME` and are invalidated on logout.
+**Reverse proxies:** Forwarded headers (`X-Forwarded-For`, `X-Real-IP`) are never used for authentication. Only an address listed in `TRUSTED_PROXY_HOSTS` may supply `X-Forwarded-Proto` (Secure cookie detection) and `X-Forwarded-Host`/`X-Forwarded-Port` (CSRF origin matching). Configure the proxy to pass these when TLS terminates there; all other forwarded headers are ignored.
+
+**Login security:** Credentials are accepted only in the POST body (JSON) — never in the query string. Comparisons are constant-time; credentials and tokens are never logged. Failed attempts are rate-limited per client (`LOGIN_RATE_LIMIT` / `LOGIN_RATE_WINDOW`, HTTP 429 when exceeded). Sessions expire per `SESSION_LIFETIME` and are invalidated on logout.
 
 ### Protected Endpoints
 
@@ -226,20 +229,22 @@ Sensitive GET endpoints require authentication:
 - `GET /img/proxy`
 - `GET /admin`
 
-Public endpoints (no auth required):
-- `GET /health`
+Read-only metadata endpoints (require auth unless `PUBLIC_READ_ACCESS=true`):
 - `GET /` (library browser)
 - `GET /search/{item_id}` (search page)
 - `GET /torrent/{id}` (torrent details)
 - `GET /compare/{tmdb_id}` (comparison page)
-- `GET /api/search/*` (search APIs)
-- `GET /api/torrent/{id}` (torrent detail API)
+- `GET /api/search/*`, `/api/advanced-search`, `/api/compare/*`, `/api/best/*`, `/api/torrent/*`, `/api/latest`
+
+Always public:
+- `GET /health` (no external integrations required)
+- `GET /login` and its static assets
 
 ### CSRF Protection
 
 - Session cookies use `HttpOnly` + `SameSite=Strict` to prevent CSRF attacks
-- Session-authenticated POST/PUT/PATCH/DELETE requests with an `Origin` header must match the server's own origin; cross-origin requests get HTTP 403
-- API key authentication uses headers (not cookies), which are not vulnerable to CSRF
+- Session-authenticated POST/PUT/PATCH/DELETE requests **must** present a valid `Origin` header matching the effective origin (scheme, host, and port). Missing, `null`, malformed, or cross-origin values are rejected with HTTP 403. Behind a trusted proxy, only `TRUSTED_PROXY_HOSTS` may supply the effective scheme/host/port
+- API key authentication uses headers (not cookies) and does not require an Origin header, so legitimate programmatic clients continue to work
 - No API keys are exposed in frontend JavaScript, URLs, or localStorage
 
 ### SSRF Protection
@@ -247,7 +252,7 @@ Public endpoints (no auth required):
 The image proxy (`/img/proxy`) implements defense-in-depth SSRF protection:
 
 - **Hostname allowlist:** Only known image hosts (TMDB, UTOPIA) plus configurable extras
-- **IP validation:** Blocks loopback, private, link-local, reserved, and multicast IPs
+- **IP validation:** Only globally routable addresses pass; loopback, private, link-local, shared (100.64/10), benchmarking, documentation, reserved, multicast, unspecified, and IPv4-mapped IPv6 addresses are rejected. Applies identically to IP literals and every DNS answer
 - **DNS resolution validation:** Resolves hostnames and checks *every* DNS record
 - **DNS rebinding prevention:** The TCP connection is pinned to a validated IP; DNS is never re-resolved between validation and connect. TLS SNI/certificate verification still uses the original hostname
 - **Manual redirect handling:** Redirects are disabled at HTTP level; limited to 5 hops, each independently validated and pinned to its own validated IP
@@ -342,6 +347,8 @@ uv run pytest tests/test_image_provider.py -v
 
 Tests use mocks for all external services (UTOPIA, Jellyfin, qBittorrent, integrations). No real credentials are required.
 
+CI additionally runs a **Docker runtime smoke test**: it builds the image, starts a real container with test-only credentials, waits for `/health` to return 200, verifies an unauthenticated protected endpoint returns 401, collects logs on failure, and always removes the container. No external Jellyfin/UTOPIA/qBittorrent services are needed. The health endpoint does not depend on those integrations.
+
 ### Test Coverage
 
 - **test_server_auth.py** — Authentication, authorization, session management, fail-secure behavior
@@ -377,7 +384,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed design documentation.
 - No dedicated categories/types/resolutions list endpoints in UTOPIA API
 - Quality scoring is heuristic-based (resolution, codec, HDR, audio, source) and may not match subjective quality
 - Release detection state is file-based (JSON) — not suitable for multi-instance deployments without shared storage
-- Library quality comparison uses Jellyfin `MediaStreams` metadata (resolution from video dimensions, HDR from video range/color transfer). When a Jellyfin response omits MediaStreams, it falls back to release-name tags; unknown characteristics are reported explicitly and never treated as SDR or a known resolution, so no false upgrade is emitted. Audio stream details are available in `MediaStreams` but are not yet part of the upgrade score.
+- Library quality comparison uses Jellyfin `MediaStreams` metadata (resolution from video dimensions, HDR from video range/color transfer). Movies use their own streams; TV series are inspected episode-by-episode (paginated) and an upgrade is only claimed for the whole series when every episode has known quality that the release improves on. Missing episodes/streams are reported as limitations rather than guessed; individual failures are counted as partial failures. Unknown characteristics are never treated as SDR or a known resolution. Audio stream details are available in `MediaStreams` but are not yet part of the upgrade score.
 
 ## License
 

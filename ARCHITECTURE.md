@@ -1,4 +1,4 @@
-# UTP ↔ Jellyfin Bridge v2.0.2 — Architecture
+# UTP ↔ Jellyfin Bridge v2.0.3 — Architecture
 
 ## Overview
 
@@ -44,17 +44,17 @@ The bridge connects a Jellyfin media server to the utp.to (UNIT3D) torrent track
 
 | File | Lines | Responsibility |
 |---|---|---|
-| `server.py` | ~750 | FastAPI app, routes, lifespan, env config, admin auth, CORS |
+| `server.py` | ~1090 | FastAPI app, routes, lifespan, env config, admin auth, CORS |
 | `utp_client.py` | ~390 | UTOPIA API client, Torrent dataclass, retry logic, caching |
-| `jellyfin_client.py` | ~285 | Jellyfin API client, MediaItem dataclass, token re-auth |
+| `jellyfin_client.py` | ~305 | Jellyfin API client, MediaItem dataclass, token re-auth |
 | `qbittorrent_client.py` | ~245 | qBittorrent WebUI client, session management |
 | `torrent_search.py` | ~295 | Advanced search, filtering, sorting, comparison, duplicates |
 | `media_info_parser.py` | ~465 | MediaInfo text + release name parser, quality scoring |
-| `image_provider.py` | ~235 | SSRF-protected image proxy, TMDB poster upgrade, BBCode extraction |
+| `image_provider.py` | ~550 | SSRF-protected image proxy, TMDB poster upgrade, BBCode extraction |
 | `cache_manager.py` | ~115 | In-memory TTL cache with LRU eviction and background cleanup |
 | `task_scheduler.py` | ~195 | Async background task scheduler with history |
-| `automation.py` | ~285 | Release detection, quality monitoring, notifications, state persistence |
-| `integration_manager.py` | ~320 | Radarr, Sonarr, Prowlarr, Seerr, Bazarr, ntfy integrations |
+| `automation.py` | ~500 | Release detection, quality monitoring, notifications, state persistence |
+| `integration_manager.py` | ~475 | Radarr, Sonarr, Prowlarr, Seerr, Bazarr, ntfy integrations |
 
 ## Data Flow
 
@@ -107,7 +107,7 @@ When `ADMIN_API_KEY` is set, mutation endpoints require `X-API-Key` header:
 - Notifications
 - Radarr/Sonarr add
 
-When unset, endpoints are unprotected (local deployment mode).
+When unset, endpoints are inaccessible unless `DEV_ALLOW_LOOPBACK=true` is explicitly enabled. Placeholder secrets are rejected. Read-only metadata endpoints additionally require auth unless `PUBLIC_READ_ACCESS=true` (default false).
 
 ### Credential Handling
 - All credentials loaded from environment variables
@@ -144,7 +144,7 @@ When unset, endpoints are unprotected (local deployment mode).
 
 ## Testing
 
-151 tests across 8 test files, all using mocks for external services:
+330 tests across 11 test files, all using mocks for external services:
 
 | Test File | Coverage |
 |---|---|
@@ -166,4 +166,4 @@ When unset, endpoints are unprotected (local deployment mode).
 - No categories/types/resolutions list endpoints in UTOPIA API
 - Quality scoring is heuristic-based and may not match subjective quality assessments
 - Release detection state is file-based (JSON) — not suitable for multi-instance deployments without shared storage
-- No built-in rate limiting (relies on UTOPIA API's own rate limits + caching)
+- Login attempts are rate-limited per client; other APIs rely on UTOPIA rate limits + caching

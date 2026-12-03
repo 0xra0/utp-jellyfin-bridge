@@ -1,6 +1,6 @@
 [project]
 name = "utp-jellyfin-bridge"
-version = "2.0.2"
+version = "2.0.3"
 description = "Bridge between Jellyfin and utp.to (UNIT3D) tracker with qBittorrent integration"
 requires-python = ">=3.12"
 dependencies = [

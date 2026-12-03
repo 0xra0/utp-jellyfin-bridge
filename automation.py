@@ -220,6 +220,9 @@ class AutomationTasks:
         started = datetime.now(timezone.utc).isoformat()
         upgrades: list[dict] = []
         errors = 0
+        episodes_checked = 0
+        episodes_unavailable = 0
+        limitations: list[str] = []
 
         try:
             items = await self.jf.get_library_items()
@@ -240,14 +243,48 @@ class AutomationTasks:
 
                     a = best.analysis
 
-                    # Determine current library item quality from its path/name.
-                    # Jellyfin MediaItem doesn't carry MediaInfo, so we infer
-                    # from the item name/path which typically contains resolution.
-                    current_quality = self._infer_item_quality(item)
-
-                    # An upgrade is available if the best release is better
-                    # than what's currently in the library.
-                    is_upgrade = self._is_quality_upgrade(current_quality, a)
+                    # Movies use their own MediaStreams. Series must use
+                    # episode streams: the Series container is not a video
+                    # file and may carry unrelated or absent MediaStreams.
+                    if item.type == "Series":
+                        episodes = await self.jf.get_episodes(item.id)
+                        if not episodes:
+                            episodes_unavailable += 1
+                            limitations.append(
+                                f"{item.name}: no episodes available; cannot compare quality"
+                            )
+                            continue
+                        episode_qualities = [
+                            self._quality_from_stream(s)
+                            for ep in episodes
+                            for s in [self._video_stream(ep)]
+                            if s is not None
+                        ]
+                        if not episode_qualities:
+                            episodes_unavailable += 1
+                            limitations.append(
+                                f"{item.name}: episodes have no video MediaStreams; cannot compare quality"
+                            )
+                            continue
+                        episodes_checked += len(episode_qualities)
+                        # A release can only be claimed as an upgrade for the
+                        # whole series when every episode has known quality
+                        # and the release improves on all of them.
+                        if any(
+                            q["resolution"] == "unknown" or q["hdr"] == "unknown"
+                            for q in episode_qualities
+                        ):
+                            limitations.append(
+                                f"{item.name}: incomplete episode metadata; skipping upgrade claim"
+                            )
+                            continue
+                        is_upgrade = all(
+                            self._is_quality_upgrade(q, a) for q in episode_qualities
+                        )
+                        current_quality = episode_qualities[0]
+                    else:
+                        current_quality = self._infer_item_quality(item)
+                        is_upgrade = self._is_quality_upgrade(current_quality, a)
 
                     if is_upgrade:
                         upgrades.append({
@@ -281,6 +318,9 @@ class AutomationTasks:
                     "errors": errors,
                     "partial_failure": partial_failure,
                     "upgrades": upgrades[:10],
+                    "episodes_checked": episodes_checked,
+                    "episodes_unavailable": episodes_unavailable,
+                    "limitations": limitations[:10],
                 },
                 error=f"{errors} item(s) failed" if partial_failure else None,
             )
@@ -384,6 +424,23 @@ class AutomationTasks:
             hdr = "unknown"
 
         return {"resolution": resolution or "unknown", "hdr": hdr}
+
+    @staticmethod
+    def _video_stream(episode: dict) -> dict | None:
+        """Return the first video MediaStream of an episode, if any."""
+        if not isinstance(episode, dict):
+            return None
+        streams = episode.get("MediaStreams")
+        if not isinstance(streams, list):
+            return None
+        return next(
+            (
+                s for s in streams
+                if isinstance(s, dict)
+                and str(s.get("Type", "")).lower() == "video"
+            ),
+            None,
+        )
 
     @staticmethod
     def _quality_from_stream(video: dict) -> dict:

@@ -156,3 +156,51 @@ class TestItemParsing:
         s = c.stats()
         assert s["authenticated"] is True
         assert s["request_count"] == 0
+
+
+class TestEpisodeFetching:
+    """Episode fetches must include MediaStreams and paginate."""
+
+    @pytest.mark.asyncio
+    async def test_get_episodes_requests_media_streams_and_paginates(self):
+        import httpx
+        from jellyfin_client import JellyfinClient
+
+        client = JellyfinClient("http://jf:8096", "user", "pass")
+        client._token = "token"
+        client._user_id = "uid"
+        pages = [
+            {"Items": [{"Id": "e1", "Name": "E1", "Type": "Episode", "MediaStreams": [
+                {"Type": "Video", "Width": 1920, "Height": 1080}
+            ]}]},  # short page -> stops
+        ]
+        resp = httpx.Response(200, json=pages[0], request=httpx.Request("GET", "http://jf:8096"))
+        client._client.get = AsyncMock(return_value=resp)
+        episodes = await client.get_episodes("series-1")
+        assert len(episodes) == 1
+        params = client._client.get.call_args.kwargs["params"]
+        assert "MediaStreams" in params.get("Fields", "")
+        assert params.get("StartIndex") == 0
+        assert params.get("Limit") == 200
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_get_episodes_full_page_fetches_next_page(self):
+        import httpx
+        from jellyfin_client import JellyfinClient
+
+        client = JellyfinClient("http://jf:8096", "user", "pass")
+        client._token = "token"
+        client._user_id = "uid"
+        first = {"Items": [{"Id": f"e{i}", "Name": f"E{i}", "Type": "Episode"} for i in range(200)]}
+        second = {"Items": [{"Id": "e200", "Name": "E200", "Type": "Episode"}]}
+        responses = [
+            httpx.Response(200, json=body, request=httpx.Request("GET", "http://jf:8096"))
+            for body in (first, second)
+        ]
+        client._client.get = AsyncMock(side_effect=responses)
+        episodes = await client.get_episodes("series-1")
+        assert len(episodes) == 201
+        assert client._client.get.call_count == 2
+        assert client._client.get.call_args_list[1].kwargs["params"]["StartIndex"] == 200
+        await client.close()

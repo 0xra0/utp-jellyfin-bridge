@@ -440,3 +440,149 @@ class TestGetTorrentImages:
         result = get_torrent_images(torrent)
         assert result["posters"] == []
         assert result["screenshots"] == []
+
+
+class TestGlobalIPValidation:
+    """All non-global IPs must be rejected, including CGNAT and mapped IPv6."""
+
+    @pytest.mark.parametrize("ip", [
+        "127.0.0.1", "10.0.0.1", "169.254.169.254", "100.100.100.200",
+        "100.64.0.1", "192.0.2.1", "198.18.0.1", "::1", "fc00::1",
+        "fe80::1", "::ffff:100.100.100.200", "0.0.0.0", "::",
+        "224.0.0.1", "ff02::1",
+    ])
+    def test_non_global_ips_rejected(self, provider, ip):
+        assert provider._is_ip_private_or_unsafe(ip) is True, ip
+
+    @pytest.mark.parametrize("ip", ["8.8.8.8", "2001:4860:4860::8888", "104.18.32.7"])
+    def test_global_ips_allowed(self, provider, ip):
+        assert provider._is_ip_private_or_unsafe(ip) is False, ip
+
+    async def test_dns_any_unsafe_ip_blocks(self, provider):
+        """A single non-global DNS answer must reject the whole hostname."""
+        with patch("socket.getaddrinfo", return_value=[
+            (socket.AF_INET, None, None, None, ("8.8.8.8", 0)),
+            (socket.AF_INET, None, None, None, ("100.64.0.1", 0)),
+        ]):
+            assert await provider._resolve_and_validate_host("image.tmdb.org") == []
+
+    async def test_dns_empty_response_blocks(self, provider):
+        with patch("socket.getaddrinfo", return_value=[]):
+            assert await provider._resolve_and_validate_host("image.tmdb.org") == []
+
+
+class TestConnectionLifecycle:
+    """Every request must close its connection and response stream."""
+
+    async def test_request_closes_connection_on_success(self, provider):
+        class FakeStream:
+            def __init__(self):
+                self.closed = False
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                raise StopAsyncIteration
+
+            async def aclose(self):
+                self.closed = True
+
+        class FakeResponse:
+            def __init__(self, stream):
+                self.status = 200
+                self.headers = [(b"content-type", b"image/jpeg")]
+                self.stream = stream
+
+        class FakeConnection:
+            def __init__(self):
+                self.closed = False
+                self.stream = FakeStream()
+
+            async def handle_async_request(self, request):
+                return FakeResponse(self.stream)
+
+            async def aclose(self):
+                self.closed = True
+
+        conn = FakeConnection()
+        with patch("httpcore.AsyncHTTPConnection", return_value=conn):
+            response = await provider._request("https://image.tmdb.org/a.jpg", "8.8.8.8")
+            assert response.status == 200
+            assert conn.stream.closed is False
+            await response.aclose()
+        assert conn.stream.closed is True
+        assert conn.closed is True
+
+    async def test_request_closes_connection_on_request_failure(self, provider):
+        """A network failure before a response must still close the connection."""
+        class FakeConnection:
+            def __init__(self):
+                self.closed = False
+
+            async def handle_async_request(self, request):
+                raise OSError("network down")
+
+            async def aclose(self):
+                self.closed = True
+
+        conn = FakeConnection()
+        with patch("httpcore.AsyncHTTPConnection", return_value=conn):
+            with pytest.raises(OSError):
+                await provider._request("https://image.tmdb.org/a.jpg", "8.8.8.8")
+        assert conn.closed is True
+
+    async def test_fetch_image_closes_on_every_path(self, provider):
+        """fetch_image must close responses on success, redirect, error, oversize."""
+        class TrackedStream:
+            def __init__(self, chunks):
+                self.chunks = chunks
+                self.closed = False
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if not self.chunks:
+                    raise StopAsyncIteration
+                return self.chunks.pop(0)
+
+            async def aclose(self):
+                self.closed = True
+
+        class TrackedResponse:
+            def __init__(self, status, headers, chunks):
+                self.status = status
+                self.headers = dict(headers)
+                self.stream = TrackedStream(chunks)
+
+            def __iter__(self):
+                return iter((self.status, self.headers, self.stream))
+
+            async def aclose(self):
+                await self.stream.aclose()
+
+        scenarios = [
+            (200, [(b"content-type", b"image/jpeg")], [b"img"], True),
+            (302, [(b"location", b"https://image.tmdb.org/b.jpg")], [], False),
+            (500, [], [], False),
+            (200, [(b"content-type", b"text/html")], [b"html"], False),
+            (200, [(b"content-type", b"image/jpeg"), (b"content-length", b"99999999")], [], False),
+            (200, [(b"content-type", b"image/jpeg")], [b"x" * (10 * 1024 * 1024 + 1)], False),
+        ]
+        for status, headers, chunks, expect_ok in scenarios:
+            response = TrackedResponse(status, headers, chunks)
+
+            async def fake_request(url, pinned_ip, response=response):
+                return response.status, dict(
+                    (k.decode(), v.decode()) for k, v in response.headers.items()
+                ), response.stream
+
+            provider._request = fake_request
+            provider.cache = None
+            with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(
+                return_value=["8.8.8.8"]
+            )):
+                result = await provider.fetch_image("https://image.tmdb.org/a.jpg")
+            assert (result is not None) is expect_ok, status
+            assert response.stream.closed is True, f"stream leaked on status {status}"

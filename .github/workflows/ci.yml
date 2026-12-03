@@ -43,3 +43,56 @@ jobs:
 
       - name: Build Docker image
         run: docker build -t utp-bridge-ci .
+
+      - name: Runtime smoke test (real container, CI-only credentials)
+        run: |
+          # Test-only values. Never use production secrets in CI.
+          docker run -d --name utp-bridge-smoke \
+            -e UTP_API_TOKEN=ci-test-token \
+            -e JELLYFIN_URL=http://127.0.0.1:8096 \
+            -e JELLYFIN_USERNAME=ci-test-user \
+            -e JELLYFIN_PASSWORD=ci-test-password \
+            -e ADMIN_API_KEY=ci-test-admin-key-with-random-suffix-12345 \
+            -e ADMIN_PASSWORD=ci-test-admin-password-12345 \
+            -e BRIDGE_PORT=8504 \
+            -p 18504:8504 \
+            utp-bridge-ci
+
+          # Wait for /health with a bounded timeout; fail fast on crash.
+          ready=0
+          for i in $(seq 1 60); do
+            if curl -fsS --max-time 2 http://127.0.0.1:18504/health > /tmp/utp-health.json 2>/dev/null; then
+              ready=1
+              break
+            fi
+            if ! docker ps --format '{{.Names}}' | grep -qx utp-bridge-smoke; then
+              echo "Container exited during startup"
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$ready" -ne 1 ]; then
+            echo "Container failed to become ready"
+            docker logs utp-bridge-smoke || true
+            exit 1
+          fi
+
+          cat /tmp/utp-health.json
+          echo
+          # Protected endpoint must reject anonymous access.
+          status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 \
+            http://127.0.0.1:18504/api/stats)
+          echo "Unauthenticated /api/stats status: $status"
+          if [ "$status" != "401" ]; then
+            echo "Expected 401 from protected endpoint"
+            docker logs utp-bridge-smoke || true
+            exit 1
+          fi
+          echo "Runtime smoke test passed"
+
+      - name: Collect smoke-test logs and clean up
+        if: always()
+        run: |
+          docker logs utp-bridge-smoke || true
+          docker rm -f utp-bridge-smoke || true

@@ -210,16 +210,35 @@ class JellyfinClient:
         return resp.json().get("Items", [])
 
     async def get_episodes(self, series_id: str) -> list[dict]:
-        """Get all episodes for a TV series."""
+        """Get all episodes for a TV series, including MediaStreams.
+
+        Jellyfin paginates episode lists; a single request would silently
+        omit episodes beyond the first page and produce incomplete quality
+        comparisons. Every page is fetched until a short page is returned.
+        """
         if not self._user_id:
             await self.authenticate()
-        resp = await self._client.get(
-            f"/Shows/{series_id}/Episodes",
-            headers=self._auth_headers(),
-            params={"userId": self._user_id},
-        )
-        resp.raise_for_status()
-        return resp.json().get("Items", [])
+        episodes: list[dict] = []
+        start_index = 0
+        page_size = 200
+        while True:
+            resp = await self._client.get(
+                f"/Shows/{series_id}/Episodes",
+                headers=self._auth_headers(),
+                params={
+                    "userId": self._user_id,
+                    "Fields": "MediaStreams,Path,ProviderIds",
+                    "StartIndex": start_index,
+                    "Limit": page_size,
+                },
+            )
+            resp.raise_for_status()
+            batch = resp.json().get("Items", [])
+            episodes.extend(batch)
+            if len(batch) < page_size:
+                break
+            start_index += page_size
+        return episodes
 
     async def get_similar(self, item_id: str, limit: int = 12) -> list[MediaItem]:
         """Get similar items from Jellyfin."""

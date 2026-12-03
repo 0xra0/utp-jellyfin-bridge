@@ -206,8 +206,13 @@ class TestSessionAuth:
         # Create an expired session
         expired_token = "expired-token"
         server._sessions[expired_token] = time.time() - 1  # Expired 1 second ago
-        # Try to access a protected endpoint
-        resp = client.get("/api/stats", cookies={"utp_admin_session": expired_token})
+        # Set the cookie on the client instance (per-request cookies are
+        # deprecated in Starlette). Delete it again to keep tests isolated.
+        client.cookies.set("utp_admin_session", expired_token)
+        try:
+            resp = client.get("/api/stats")
+        finally:
+            client.cookies.delete("utp_admin_session")
         assert resp.status_code == 401
         # Expired session should be cleaned up
         assert expired_token not in server._sessions
@@ -470,3 +475,123 @@ class TestLoginHardening:
             headers={"Origin": "http://testserver"},
         )
         assert resp.status_code == 200
+
+
+class TestCSRFOriginRequired:
+    """Session state changes must have a valid same-origin Origin header."""
+
+    @pytest.fixture
+    def session_client(self, app_client):
+        client, server = app_client
+        login = client.post("/api/auth/login", json={"password": "test-secret-key"})
+        assert login.status_code == 200
+        return client, server
+
+    @pytest.mark.parametrize("origin", [None, "null", "not-a-url", "https://evil.example"])
+    def test_invalid_or_missing_origin_rejected(self, session_client, origin):
+        client, _ = session_client
+        headers = {"Origin": origin} if origin is not None else {}
+        resp = client.post("/api/cache/clear", headers=headers)
+        assert resp.status_code == 403, origin
+
+    def test_correct_origin_allowed(self, session_client):
+        client, _ = session_client
+        resp = client.post("/api/cache/clear", headers={"Origin": "http://testserver"})
+        assert resp.status_code == 200
+
+    def test_api_key_without_origin_allowed(self, app_client):
+        client, _ = app_client
+        resp = client.post(
+            "/api/cache/clear", headers={"X-API-Key": "test-secret-key"}
+        )
+        assert resp.status_code == 200
+
+    def test_trusted_proxy_effective_origin_allowed(self, session_client):
+        client, server = session_client
+        original = server.TRUSTED_PROXY_HOSTS
+        server.TRUSTED_PROXY_HOSTS = {"testclient"}
+        try:
+            resp = client.post(
+                "/api/cache/clear",
+                headers={"Origin": "https://bridge.example", "X-Forwarded-Proto": "https",
+                         "X-Forwarded-Host": "bridge.example"},
+            )
+            assert resp.status_code == 200
+        finally:
+            server.TRUSTED_PROXY_HOSTS = original
+
+
+class TestPlaceholderCredentials:
+    """Known placeholder secrets must never authenticate."""
+
+    def test_placeholder_api_key_rejected(self, app_client):
+        client, server = app_client
+        original = server.ADMIN_API_KEY
+        server.ADMIN_API_KEY = "change-me-to-a-strong-random-string"
+        try:
+            assert client.get(
+                "/api/stats", headers={"X-API-Key": "change-me-to-a-strong-random-string"}
+            ).status_code == 401
+        finally:
+            server.ADMIN_API_KEY = original
+
+    def test_placeholder_password_rejected(self, app_client):
+        client, server = app_client
+        original = server.ADMIN_PASSWORD
+        server.ADMIN_PASSWORD = "admin"
+        try:
+            assert client.post(
+                "/api/auth/login", json={"password": "admin"}
+            ).status_code == 401
+        finally:
+            server.ADMIN_PASSWORD = original
+
+
+class TestPublicReadAccess:
+    """Read endpoints require auth unless PUBLIC_READ_ACCESS=true."""
+
+    @pytest.fixture
+    def read_client(self, app_client):
+        client, server = app_client
+        original = server.PUBLIC_READ_ACCESS
+        server.PUBLIC_READ_ACCESS = False
+        server.utp.search_by_tmdb = AsyncMock(return_value=[])
+        server.utp.search = AsyncMock(return_value=[])
+        server.utp.get_latest = AsyncMock(return_value=[])
+        server.utp.get_torrent = AsyncMock(return_value=None)
+        server.jf.get_library_items = AsyncMock(return_value=[])
+        server.jf.get_item = AsyncMock(return_value=None)
+        original_search_engine = server.search_engine
+        server.search_engine = MagicMock()
+        server.search_engine.search = AsyncMock(return_value=[])
+        server.search_engine.get_available_filters = MagicMock(return_value={})
+        server.search_engine.get_best_release = MagicMock(return_value=None)
+        server.search_engine.build_comparison = MagicMock(return_value=[])
+        server.search_engine.detect_duplicates = MagicMock(return_value=[])
+        try:
+            yield client, server
+        finally:
+            server.PUBLIC_READ_ACCESS = original
+            server.search_engine = original_search_engine
+
+    @pytest.mark.parametrize("path", [
+        "/", "/search/abc", "/torrent/1", "/compare/1", "/api/search/1",
+        "/api/search?name=x", "/api/advanced-search?name=x", "/api/compare/1",
+        "/api/best/1", "/api/torrent/1", "/api/latest",
+    ])
+    def test_reads_protected_by_default(self, read_client, path):
+        client, _ = read_client
+        assert client.get(path).status_code == 401, path
+
+    @pytest.mark.parametrize("path", [
+        "/", "/api/search/1", "/api/advanced-search?name=x", "/api/latest",
+    ])
+    def test_reads_public_when_enabled(self, read_client, path):
+        client, server = read_client
+        server.PUBLIC_READ_ACCESS = True
+        assert client.get(path).status_code == 200, path
+
+    def test_health_and_login_always_public(self, app_client):
+        client, _ = app_client
+        assert client.get("/health").status_code == 200
+        assert client.get("/login").status_code == 200

@@ -135,6 +135,48 @@ def get_torrent_images(torrent) -> dict[str, list[TorrentImage]]:
     return result
 
 
+class _NullConnection:
+    """Connection stand-in for injected/mock responses with no real socket."""
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _PinnedResponse:
+    """Owns a pinned connection and its response stream until ``aclose()``.
+
+    ``status``/``headers``/``stream`` preserve the existing ``_request``
+    contract; ``aclose()`` is the single reliable cleanup path for both the
+    stream and the connection, including on redirects and failures.
+    """
+
+    def __init__(self, status, headers, stream, connection):
+        self.status = status
+        self.headers = headers
+        self.stream = stream
+        self._connection = connection
+        self._closed = False
+
+    def __iter__(self):
+        # Preserve the existing (status, headers, body) unpacking contract.
+        return iter((self.status, self.headers, self.stream))
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            aclose = getattr(self.stream, "aclose", None)
+            if aclose:
+                await aclose()
+            else:
+                close = getattr(self.stream, "close", None)
+                if close:
+                    close()
+        finally:
+            await self._connection.aclose()
+
+
 class _PinnedIPBackend:
     """httpcore network backend that dials a pre-validated IP address.
 
@@ -228,27 +270,22 @@ class ImageProvider:
         await self._client.aclose()
 
     def _is_ip_private_or_unsafe(self, ip_str: str) -> bool:
-        """Check if an IP address is private, loopback, link-local, or reserved.
+        """Reject every address that is not globally routable.
 
-        Blocks:
-        - Loopback (127.0.0.0/8, ::1)
-        - Private (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7)
-        - Link-local (169.254.0.0/16, fe80::/10) — includes cloud metadata
-        - Reserved/unspecified (0.0.0.0, ::)
-        - Multicast
+        ``ipaddress`` tracks the IANA special-purpose registry, so
+        ``is_global`` covers private, loopback, link-local, shared address
+        space (100.64/10), benchmarking (198.18/15), documentation, reserved
+        and multicast ranges, plus IPv4-mapped IPv6 addresses — cases that
+        the previous field-by-field check missed.
         """
         try:
             ip = ipaddress.ip_address(ip_str)
         except ValueError:
             return True  # Invalid IP = unsafe
-        return (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        )
+        # is_global excludes private/loopback/link-local/shared/reserved/
+        # mapped addresses, but multicast and unspecified addresses report
+        # is_global=True on some Python versions — reject them explicitly.
+        return not ip.is_global or ip.is_multicast or ip.is_unspecified
 
     def _is_url_allowed(self, url: str) -> bool:
         """Validate that a URL is safe to proxy.
@@ -317,8 +354,10 @@ class ImageProvider:
     async def _request(self, url: str, pinned_ip: str):
         """Perform a request connected to ``pinned_ip`` with original TLS SNI.
 
-        Returns ``(status, headers_dict, body_or_stream)``. Streaming bodies
-        are consumed with a hard size cap in ``fetch_image``.
+        Returns a ``_PinnedResponse`` whose ``aclose()`` closes both the
+        response stream and the connection. ``handle_async_request`` is used
+        instead of ``request`` because the latter eagerly reads and closes
+        the body, defeating streaming and the size cap.
         """
         parsed = httpx.URL(url)
         host = parsed.host
@@ -331,18 +370,30 @@ class ImageProvider:
             retries=0,
         )
         path = parsed.raw_path.decode("ascii")
-        response = await connection.request(
-            "GET", path, headers={"Host": host, "User-Agent": "UTP-Jellyfin-Bridge/2.0"},
-            extensions={"timeout": {
-                "connect": 5.0, "read": self._timeout,
-                "write": 5.0, "pool": 5.0,
-            }},
-        )
-        headers = {
-            k.decode("latin-1").lower(): v.decode("latin-1")
-            for k, v in response.headers
-        }
-        return response.status, headers, response.stream
+        response = None
+        try:
+            response = await connection.handle_async_request(
+                httpcore.Request(
+                    "GET", path,
+                    headers={"Host": host, "User-Agent": "UTP-Jellyfin-Bridge/2.0"},
+                    extensions={"timeout": {
+                        "connect": 5.0, "read": self._timeout,
+                        "write": 5.0, "pool": 5.0,
+                    }},
+                )
+            )
+            # Explicit Host is required because handle_async_request bypasses
+            # the header-normalization that request() performs.
+            headers = {
+                k.decode("latin-1").lower(): v.decode("latin-1")
+                for k, v in response.headers
+            }
+            return _PinnedResponse(response.status, headers, response.stream, connection)
+        except BaseException:
+            # Never leak a connection when the request itself fails. Do not
+            # swallow cancellation: re-raise after cleanup.
+            await connection.aclose()
+            raise
 
     async def _pinned_ips(self, host: str, url: str) -> list[str]:
         """Resolve a hostname, or return the literal IP for an IP-literal URL."""
@@ -372,6 +423,7 @@ class ImageProvider:
         max_redirects = 5
 
         for hop in range(max_redirects + 1):
+            response = None
             try:
                 parsed = httpx.URL(current_url)
                 pinned_ips = await self._pinned_ips(parsed.host, current_url)
@@ -381,7 +433,15 @@ class ImageProvider:
                 # The first validated IP is the one we connect to. Working
                 # through the rest on failure would add retry complexity; a
                 # single validated IP is sufficient for image fetching.
-                status, headers, body = await self._request(current_url, pinned_ips[0])
+                raw = await self._request(current_url, pinned_ips[0])
+                # Normalize the return value so cleanup is uniform: real
+                # requests return a _PinnedResponse, tests/injected clients
+                # may return a plain (status, headers, body) tuple.
+                if isinstance(raw, tuple):
+                    response = _PinnedResponse(raw[0], raw[1], raw[2], _NullConnection())
+                else:
+                    response = raw  # already owns its cleanup (e.g. _PinnedResponse)
+                status, headers, body = response
 
                 if status in (301, 302, 303, 307, 308):
                     if hop == max_redirects:
@@ -432,9 +492,6 @@ class ImageProvider:
                             logger.warning(
                                 "Image proxy rejected oversized body for %s", url
                             )
-                            aclose = getattr(body, "aclose", None)
-                            if aclose:
-                                await aclose()
                             return None
                         collected.append(bytes(chunk))
                 data = b"".join(collected)
@@ -449,6 +506,12 @@ class ImageProvider:
                     OSError, ValueError) as e:
                 logger.warning("Failed to fetch image %s: %s", url, e)
                 return None
+            finally:
+                # Single ownership point: every response (success, redirect,
+                # error, oversize, timeout) releases its stream and connection.
+                # Cancellation (BaseException) still propagates after cleanup.
+                if response is not None:
+                    await response.aclose()
 
         logger.warning("Image proxy: too many redirects for %s", url)
         return None

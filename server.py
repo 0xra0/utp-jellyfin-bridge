@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from dotenv import load_dotenv
+import httpx
 from fastapi import FastAPI, Request, Query, Depends, HTTPException, Security, Cookie
 from fastapi.security import APIKeyHeader
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -78,6 +79,18 @@ SESSION_LIFETIME = int(os.getenv("SESSION_LIFETIME", "43200"))
 
 # Login attempts: client host -> list of failed-attempt timestamps.
 _login_attempts: dict[str, list[float]] = {}
+
+# Known placeholder secrets that must never grant administrator access.
+_PLACEHOLDER_SECRETS = {
+    "change-me-to-a-strong-random-string",
+    "change-me", "change-me-to-a-strong-random-string", "changeme",
+    "your_api_key_here", "your-api-key-here", "admin", "password",
+    "secret", "test", "default", "placeholder",
+}
+
+# When false (default), endpoints exposing library/torrent/search metadata
+# require authentication. Admin and mutation endpoints always require it.
+PUBLIC_READ_ACCESS = os.getenv("PUBLIC_READ_ACCESS", "false").lower() == "true"
 
 # CORS (if needed for external dashboards)
 CORS_ORIGINS = [
@@ -154,7 +167,7 @@ async def lifespan(app: FastAPI):
     logger.info("Bridge stopped")
 
 
-app = FastAPI(title="UTP ↔ Jellyfin Bridge", version="2.0.2", lifespan=lifespan)
+app = FastAPI(title="UTP ↔ Jellyfin Bridge", version="2.0.3", lifespan=lifespan)
 templates = Jinja2Templates(directory="templates")
 
 # Optional CORS
@@ -184,9 +197,22 @@ def _is_loopback(request: Request) -> bool:
     return host in ("127.0.0.1", "::1", "localhost")
 
 
+def _is_placeholder_secret(value: str | None) -> bool:
+    """Reject common placeholder credentials copied from examples/docs."""
+    if not isinstance(value, str) or not value:
+        return True
+    normalized = value.strip().lower()
+    return (
+        normalized in _PLACEHOLDER_SECRETS
+        or normalized.startswith("change-me")
+        or normalized.startswith("your-")
+        or normalized.startswith("your_")
+    )
+
+
 def _check_api_key(api_key: str | None) -> bool:
-    """Constant-time comparison of API key."""
-    if not ADMIN_API_KEY:
+    """Constant-time comparison of API key; placeholders never authenticate."""
+    if _is_placeholder_secret(ADMIN_API_KEY):
         return False
     if not api_key:
         return False
@@ -206,22 +232,77 @@ def _check_session(session_token: str | None) -> bool:
     return True
 
 
+def _is_trusted_proxy(request: Request) -> bool:
+    return bool(
+        request.client
+        and request.client.host in TRUSTED_PROXY_HOSTS
+    )
+
+
 def _is_https(request: Request) -> bool:
     """Detect HTTPS. Forwarded headers are trusted only from configured proxies."""
     if request.url.scheme == "https":
         return True
-    client = request.client
-    if client and client.host in TRUSTED_PROXY_HOSTS:
+    if _is_trusted_proxy(request):
         return request.headers.get("x-forwarded-proto", "").lower() == "https"
     return False
+
+
+def _effective_origin(request: Request) -> tuple[str, str, int | None]:
+    """Return (scheme, host, port) of the externally visible origin.
+
+    Only explicitly configured trusted proxies may override scheme/host/port.
+    Untrusted forwarded headers are ignored entirely.
+    """
+    scheme = "https" if _is_https(request) else "http"
+    host = request.url.hostname or ""
+    port = request.url.port
+    if _is_trusted_proxy(request):
+        forwarded_host = request.headers.get("x-forwarded-host", "").split(",")[0].strip()
+        if forwarded_host:
+            if ":" in forwarded_host and not forwarded_host.startswith("["):
+                host, _, port_str = forwarded_host.rpartition(":")
+                try:
+                    port = int(port_str)
+                except ValueError:
+                    port = None
+            else:
+                host = forwarded_host.strip("[]")
+        forwarded_port = request.headers.get("x-forwarded-port", "").split(",")[0].strip()
+        if forwarded_port.isdigit():
+            port = int(forwarded_port)
+    return scheme, host.lower(), port
+
+
+def _origin_allowed(request: Request, origin: str | None) -> bool:
+    """Require an exact, normalized same-origin match for session writes."""
+    if not origin or origin.strip().lower() == "null":
+        return False
+    try:
+        parsed = httpx.URL(origin)
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.host:
+        return False
+    expected_scheme, expected_host, expected_port = _effective_origin(request)
+    actual_port = parsed.port
+    if actual_port is None:
+        actual_port = 443 if parsed.scheme == "https" else 80
+    if expected_port is None:
+        expected_port = 443 if expected_scheme == "https" else 80
+    return (
+        parsed.scheme.lower() == expected_scheme
+        and parsed.host.lower() == expected_host
+        and actual_port == expected_port
+    )
 
 
 def _dev_loopback_allowed(request: Request) -> bool:
     """Explicit, opt-in local development access only when no key is set."""
     return (
         DEV_ALLOW_LOOPBACK
-        and not ADMIN_API_KEY
-        and not ADMIN_PASSWORD
+        and _is_placeholder_secret(ADMIN_API_KEY)
+        and _is_placeholder_secret(ADMIN_PASSWORD)
         and _is_loopback(request)
     )
 
@@ -241,10 +322,10 @@ def require_admin(
     if _check_api_key(api_key):
         return {"method": "api_key"}
     if _check_session(session):
-        # Session-authenticated state changes must come from the same origin.
+        # Session-authenticated state changes must present a valid, explicit
+        # same-origin Origin header. API-key clients bypass this by design.
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
-            origin = request.headers.get("origin")
-            if origin and origin.rstrip("/") != str(request.base_url).rstrip("/"):
+            if not _origin_allowed(request, request.headers.get("origin")):
                 raise HTTPException(status_code=403, detail="Cross-origin request rejected")
         return {"method": "session"}
     if _dev_loopback_allowed(request):
@@ -256,10 +337,30 @@ def require_admin(
 require_admin_or_loopback = require_admin
 
 
+def require_public_read(
+    request: Request,
+    api_key: str = Security(_api_key_header),
+    session: str | None = Cookie(None, alias="utp_admin_session"),
+):
+    """Gate metadata read endpoints unless PUBLIC_READ_ACCESS=true.
+
+    Mirrors ``require_admin`` without CSRF checks (reads are non-mutating) so
+    FastAPI injects credentials properly. Admin and mutation endpoints never
+    use this dependency.
+    """
+    if PUBLIC_READ_ACCESS:
+        return {"method": "public"}
+    if _check_api_key(api_key):
+        return {"method": "api_key"}
+    if _check_session(session) or _dev_loopback_allowed(request):
+        return {"method": "session" if session else "loopback"}
+    raise HTTPException(status_code=401, detail="Authentication required")
+
+
 # --- Web UI ---
 
 @app.get("/", response_class=HTMLResponse)
-async def index(request: Request):
+async def index(request: Request, _auth=Depends(require_public_read)):
     """Show library items with links to search utp.to."""
     try:
         items = await jf.get_library_items()
@@ -318,10 +419,10 @@ async def api_login(request: Request):
     if credential:
         # Compare against both secrets in constant time regardless of which
         # one matched, to avoid leaking configuration through timing.
-        password_ok = bool(ADMIN_PASSWORD) and hmac.compare_digest(
+        password_ok = not _is_placeholder_secret(ADMIN_PASSWORD) and hmac.compare_digest(
             credential, ADMIN_PASSWORD
         )
-        key_ok = bool(ADMIN_API_KEY) and hmac.compare_digest(
+        key_ok = not _is_placeholder_secret(ADMIN_API_KEY) and hmac.compare_digest(
             credential, ADMIN_API_KEY
         )
         authenticated = password_ok or key_ok
@@ -379,7 +480,7 @@ async def api_auth_status(
 
 
 @app.get("/search/{item_id}", response_class=HTMLResponse)
-async def search_for_item(request: Request, item_id: str):
+async def search_for_item(request: Request, item_id: str, _auth=Depends(require_public_read)):
     """Search utp.to for torrents matching a Jellyfin library item."""
     item = await jf.get_item(item_id)
     if not item:
@@ -415,7 +516,7 @@ async def search_for_item(request: Request, item_id: str):
 
 
 @app.get("/torrent/{torrent_id}", response_class=HTMLResponse)
-async def torrent_detail(request: Request, torrent_id: str):
+async def torrent_detail(request: Request, torrent_id: str, _auth=Depends(require_public_read)):
     """Show detailed torrent info with MediaInfo analysis."""
     try:
         torrent = await utp.get_torrent(torrent_id)
@@ -444,6 +545,7 @@ async def torrent_detail(request: Request, torrent_id: str):
 @app.get("/api/search/{tmdb_id}")
 async def api_search(
     tmdb_id: int,
+    _auth=Depends(require_public_read),
     tmdb_type: str = Query("movie"),
     sort: str | None = Query(None),
     direction: str = Query("desc"),
@@ -474,6 +576,7 @@ async def api_search(
 
 @app.get("/api/search")
 async def api_search_multi(
+    _auth=Depends(require_public_read),
     tmdb_id: int | None = Query(None),
     imdb_id: str | None = Query(None),
     tvdb_id: str | None = Query(None),
@@ -514,7 +617,7 @@ async def api_search_multi(
 
 
 @app.get("/api/torrent/{torrent_id}")
-async def api_torrent_detail(torrent_id: str):
+async def api_torrent_detail(torrent_id: str, _auth=Depends(require_public_read)):
     """JSON API: get detailed torrent info with MediaInfo analysis."""
     torrent = await utp.get_torrent(torrent_id)
     if not torrent:
@@ -573,7 +676,7 @@ async def api_user(_auth=Depends(require_admin)):
 
 
 @app.get("/api/latest")
-async def api_latest(per_page: int = Query(25, ge=1, le=100)):
+async def api_latest(per_page: int = Query(25, ge=1, le=100), _auth=Depends(require_public_read)):
     """JSON API: get latest torrents."""
     torrents = await utp.get_latest(per_page)
     return JSONResponse(
@@ -582,7 +685,7 @@ async def api_latest(per_page: int = Query(25, ge=1, le=100)):
 
 
 @app.get("/api/compare/{tmdb_id}")
-async def api_compare(tmdb_id: int, tmdb_type: str = Query("movie")):
+async def api_compare(tmdb_id: int, tmdb_type: str = Query("movie"), _auth=Depends(require_public_read)):
     """JSON API: compare all releases for a movie/show."""
     torrents = await utp.search_by_tmdb(tmdb_id, tmdb_type)
     comparison = []
@@ -625,6 +728,7 @@ async def api_compare(tmdb_id: int, tmdb_type: str = Query("movie")):
 
 @app.get("/api/advanced-search")
 async def api_advanced_search(
+    _auth=Depends(require_public_read),
     tmdb_id: int | None = Query(None),
     imdb_id: str | None = Query(None),
     tvdb_id: str | None = Query(None),
@@ -674,7 +778,7 @@ async def api_advanced_search(
 
 
 @app.get("/compare/{tmdb_id}", response_class=HTMLResponse)
-async def compare_page(request: Request, tmdb_id: int, tmdb_type: str = Query("movie")):
+async def compare_page(request: Request, tmdb_id: int, tmdb_type: str = Query("movie"), _auth=Depends(require_public_read)):
     """Web UI: release comparison table for a movie/show."""
     try:
         torrents = await utp.search_by_tmdb(tmdb_id, tmdb_type)
@@ -700,7 +804,7 @@ async def compare_page(request: Request, tmdb_id: int, tmdb_type: str = Query("m
 
 
 @app.get("/api/best/{tmdb_id}")
-async def api_best_release(tmdb_id: int, tmdb_type: str = Query("movie")):
+async def api_best_release(tmdb_id: int, tmdb_type: str = Query("movie"), _auth=Depends(require_public_read)):
     """JSON API: get the best release for a movie/show."""
     torrents = await utp.search_by_tmdb(tmdb_id, tmdb_type)
     best = search_engine.get_best_release(torrents)
@@ -956,7 +1060,7 @@ async def img_proxy(url: str, _auth=Depends(require_admin)):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "version": "2.0.2"}
+    return {"status": "ok", "version": "2.0.3"}
 
 
 @app.get("/api/stats")
