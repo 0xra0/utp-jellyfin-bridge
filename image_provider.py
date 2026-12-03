@@ -363,18 +363,24 @@ class ImageProvider:
         host = parsed.host
         scheme = parsed.scheme
         port = parsed.port or (443 if scheme == "https" else 80)
-        origin = (scheme.encode(), host.encode(), port)
+        origin = httpcore.Origin(scheme=scheme.encode(), host=host.encode(), port=port)
         connection = httpcore.AsyncHTTPConnection(
             origin=origin,
             network_backend=_PinnedIPBackend(pinned_ip),
             retries=0,
         )
         path = parsed.raw_path.decode("ascii")
+        # A path-only URL has no scheme/host for httpcore to derive an origin
+        # from, so supply the same origin the connection was created with.
+        request_url = httpcore.URL(
+            scheme=scheme.encode(), host=host.encode(), port=port,
+            target=path.encode("ascii"),
+        )
         response = None
         try:
             response = await connection.handle_async_request(
                 httpcore.Request(
-                    "GET", path,
+                    "GET", request_url,
                     headers={"Host": host, "User-Agent": "UTP-Jellyfin-Bridge/2.0"},
                     extensions={"timeout": {
                         "connect": 5.0, "read": self._timeout,

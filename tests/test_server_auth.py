@@ -195,7 +195,9 @@ class TestSessionAuth:
         # Verify session exists
         assert session_cookie in server._sessions
         # Logout
-        resp = client.post("/api/auth/logout")
+        # Session-authenticated state changes require an explicit same-origin
+        # Origin header, including logout.
+        resp = client.post("/api/auth/logout", headers={"Origin": "http://testserver"})
         assert resp.status_code == 200
         # Session should be destroyed
         assert session_cookie not in server._sessions
@@ -595,3 +597,56 @@ class TestPublicReadAccess:
         client, _ = app_client
         assert client.get("/health").status_code == 200
         assert client.get("/login").status_code == 200
+
+
+class TestLogoutCSRF:
+    """Session logout must enforce the same Origin check as other writes."""
+
+    @pytest.fixture
+    def session_client(self, app_client):
+        client, server = app_client
+        login = client.post("/api/auth/login", json={"password": "test-secret-key"})
+        assert login.status_code == 200
+        return client, server
+
+    def test_valid_same_origin_logout(self, session_client):
+        client, server = session_client
+        token = next(iter(server._sessions))
+        resp = client.post("/api/auth/logout", headers={"Origin": "http://testserver"})
+        assert resp.status_code == 200
+        assert token not in server._sessions
+        assert "utp_admin_session" in resp.headers.get("set-cookie", "")
+
+    @pytest.mark.parametrize("origin", [None, "null", "not-a-url", "https://evil.example"])
+    def test_invalid_origin_rejected(self, session_client, origin):
+        client, server = session_client
+        token = next(iter(server._sessions))
+        headers = {"Origin": origin} if origin is not None else {}
+        resp = client.post("/api/auth/logout", headers=headers)
+        assert resp.status_code == 403, origin
+        assert token in server._sessions  # session must not be destroyed
+
+    def test_expired_session_logout_is_idempotent(self, app_client):
+        client, server = app_client
+        client.cookies.set("utp_admin_session", "expired-token")
+        server._sessions["expired-token"] = time.time() - 1
+        try:
+            resp = client.post("/api/auth/logout")
+        finally:
+            client.cookies.delete("utp_admin_session")
+        assert resp.status_code == 200
+        assert "expired-token" not in server._sessions
+
+    def test_repeated_logout_is_idempotent(self, session_client):
+        client, _ = session_client
+        headers = {"Origin": "http://testserver"}
+        assert client.post("/api/auth/logout", headers=headers).status_code == 200
+        assert client.post("/api/auth/logout", headers=headers).status_code == 200
+
+    def test_api_key_logout_without_origin_allowed(self, app_client):
+        """API-key clients are not session-authenticated and stay unaffected."""
+        client, _ = app_client
+        resp = client.post(
+            "/api/auth/logout", headers={"X-API-Key": "test-secret-key"}
+        )
+        assert resp.status_code == 200

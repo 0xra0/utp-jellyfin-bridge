@@ -1,4 +1,4 @@
-# UTP ↔ Jellyfin Bridge v2.0.3 — Architecture
+# UTP ↔ Jellyfin Bridge v2.0.4 — Architecture
 
 ## Overview
 
@@ -97,7 +97,7 @@ Cache is in-memory (OrderedDict) with LRU eviction at 1000 entries and backgroun
 ## Security Architecture
 
 ### SSRF Protection
-The image proxy (`/img/proxy`) validates URLs against a hostname allowlist before fetching. Default allowed hosts: `image.tmdb.org`, `img.utp.pm`, `img.utp.to`. Extensible via `IMAGE_PROXY_ALLOWED_HOSTS` env var. Non-image content types are rejected.
+The image proxy (`/img/proxy`) validates URLs against a hostname allowlist before fetching. Default allowed hosts: `image.tmdb.org`, `img.utp.pm`, `img.utp.to`. Extensible via `IMAGE_PROXY_ALLOWED_HOSTS` env var. Non-image content types are rejected. Every DNS answer must be globally routable; the TCP connection uses a validated IP while HTTP `Host` and TLS SNI/certificate verification keep the original hostname. Tests exercise the real `httpcore.AsyncHTTPConnection` path with a local controlled backend.
 
 ### Admin API Authentication
 When `ADMIN_API_KEY` is set, mutation endpoints require `X-API-Key` header:
@@ -108,6 +108,8 @@ When `ADMIN_API_KEY` is set, mutation endpoints require `X-API-Key` header:
 - Radarr/Sonarr add
 
 When unset, endpoints are inaccessible unless `DEV_ALLOW_LOOPBACK=true` is explicitly enabled. Placeholder secrets are rejected. Read-only metadata endpoints additionally require auth unless `PUBLIC_READ_ACCESS=true` (default false).
+
+Session-authenticated state-changing requests (including logout) require an exact same-origin `Origin` header after scheme/host/port normalisation. API-key clients are unaffected. Forwarded headers influence the effective origin only from `TRUSTED_PROXY_HOSTS` and are never used for authentication.
 
 ### Credential Handling
 - All credentials loaded from environment variables
@@ -144,16 +146,16 @@ When unset, endpoints are inaccessible unless `DEV_ALLOW_LOOPBACK=true` is expli
 
 ## Testing
 
-330 tests across 11 test files, all using mocks for external services:
+360 tests across 11 test files. External services are mocked; pinned-connection tests use a local controlled HTTP server and backend:
 
 | Test File | Coverage |
 |---|---|
 | `test_utp_client.py` | API failures, retries, caching, parsing, stats |
 | `test_jellyfin_client.py` | Auth, 401 re-auth, item parsing, library fetch |
 | `test_qbittorrent_client.py` | Login, 403 re-login, add torrents, failures |
-| `test_image_provider.py` | SSRF protection, image extraction, poster upgrade |
+| `test_image_provider.py` | SSRF protection, real pinned connections (dial IP, Host, SNI, TLS verification, redirects, cleanup), image extraction, poster upgrade |
 | `test_integration_manager.py` | All integrations, failures, disabled state |
-| `test_automation.py` | Release detection, state persistence, quality check |
+| `test_automation.py` | Release detection, state persistence, episode quality, release coverage, three-state failure classification |
 | `test_torrent_search.py` | Filtering, sorting, comparison, duplicates |
 | `test_media_info_parser.py` | Resolution, codec, HDR, audio, language, scoring |
 | `test_cache_manager.py` | TTL, eviction, stats, clear |
@@ -165,5 +167,6 @@ When unset, endpoints are inaccessible unless `DEV_ALLOW_LOOPBACK=true` is expli
 - `magnet_link` is usually null — downloads use `.torrent` files
 - No categories/types/resolutions list endpoints in UTOPIA API
 - Quality scoring is heuristic-based and may not match subjective quality assessments
+- Series-wide upgrade claims require release metadata that explicitly identifies a complete series; season/episode releases are not extrapolated to the whole series
 - Release detection state is file-based (JSON) — not suitable for multi-instance deployments without shared storage
 - Login attempts are rate-limited per client; other APIs rely on UTOPIA rate limits + caching

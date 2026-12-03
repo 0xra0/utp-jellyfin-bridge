@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -33,6 +34,27 @@ REFRESH_INTERVAL = int(os.getenv("REFRESH_INTERVAL", "1800"))  # 30 min
 # Default state persistence directory (override per-instance via ``state_dir``).
 STATE_DIR = Path(os.getenv("STATE_DIR", "/data/utp-bridge-state"))
 STATE_FILE = STATE_DIR / "seen_releases.json"
+
+# Release-name patterns used only to decide how much of a series a torrent
+# can cover. They are deliberately conservative: ambiguous names are reported
+# as unknown rather than producing an unsupported upgrade claim.
+_EPISODE_TAG_RE = re.compile(
+    r"\b(?:s\d{1,2}[ ._\-]*e\d{1,3}|\d{1,2}x\d{1,3}|ep(?:isode)?[ ._\-]*\d{1,3})\b",
+    re.IGNORECASE,
+)
+_SEASON_TAG_RE = re.compile(
+    r"\b(?:s(?:eason)?[ ._\-]*\d{1,2}(?!\d))\b", re.IGNORECASE
+)
+_SEASON_RANGE_RE = re.compile(
+    r"\bs\d{1,2}\s*[-–]\s*s\d{1,2}\b|"
+    r"\bseasons?\s*\d{1,2}\s*[-–]\s*\d{1,2}\b",
+    re.IGNORECASE,
+)
+_COMPLETE_SERIES_RE = re.compile(
+    r"\b(?:complete|full)\b.{0,30}\bser(?:ies)?\b|"
+    r"\bser(?:ies)?\b.{0,30}\b(?:complete|full)\b",
+    re.IGNORECASE,
+)
 
 
 class AutomationTasks:
@@ -184,22 +206,24 @@ class AutomationTasks:
 
             self._save_state()
 
-            # Report partial failure if some items errored
-            partial_failure = errors > 0 and errors < len(searchable)
+            attempted = len(searchable)
+            status = self._execution_status(attempted, errors)
+            partial_failure = status == "partial_failure"
             return TaskResult(
                 task_name="detect_new_releases",
                 # Any failed item means the task did not fully succeed.
-                success=errors == 0,
+                success=status == "success",
                 started_at=started,
                 finished_at=datetime.now(timezone.utc).isoformat(),
                 details={
-                    "items_checked": len(searchable),
+                    "items_checked": attempted,
                     "new_releases": len(new_releases),
                     "errors": errors,
                     "partial_failure": partial_failure,
+                    "execution_status": status,
                     "releases": new_releases[:10],  # Limit in response
                 },
-                error=f"{errors} item(s) failed" if partial_failure else None,
+                error=self._execution_error(status, errors),
             )
         except Exception as e:
             return TaskResult(
@@ -207,7 +231,8 @@ class AutomationTasks:
                 success=False,
                 started_at=started,
                 finished_at=datetime.now(timezone.utc).isoformat(),
-                error=str(e),
+                details={"execution_status": "total_failure", "errors": 1},
+                error=str(e) or "detect_new_releases failed",
             )
 
     async def check_library_quality(self) -> TaskResult:
@@ -221,6 +246,7 @@ class AutomationTasks:
         upgrades: list[dict] = []
         errors = 0
         episodes_checked = 0
+        episodes_with_metadata = 0
         episodes_unavailable = 0
         limitations: list[str] = []
 
@@ -247,6 +273,17 @@ class AutomationTasks:
                     # episode streams: the Series container is not a video
                     # file and may carry unrelated or absent MediaStreams.
                     if item.type == "Series":
+                        # Release coverage must be established before any
+                        # comparison: an episode release can never represent
+                        # an upgrade for a whole series.
+                        coverage = self._release_coverage(best)
+                        if coverage != "series":
+                            limitations.append(
+                                f"{item.name}: release covers {coverage}, not a complete series; "
+                                "skipping series-wide upgrade claim"
+                            )
+                            continue
+
                         episodes = await self.jf.get_episodes(item.id)
                         if not episodes:
                             episodes_unavailable += 1
@@ -254,30 +291,33 @@ class AutomationTasks:
                                 f"{item.name}: no episodes available; cannot compare quality"
                             )
                             continue
-                        episode_qualities = [
-                            self._quality_from_stream(s)
-                            for ep in episodes
-                            for s in [self._video_stream(ep)]
-                            if s is not None
-                        ]
-                        if not episode_qualities:
-                            episodes_unavailable += 1
+                        episodes_checked += len(episodes)
+                        episode_qualities: list[dict] = []
+                        for ep in episodes:
+                            stream = self._video_stream(ep)
+                            if stream is None:
+                                continue
+                            quality = self._quality_from_stream(stream)
+                            if (
+                                quality["resolution"] == "unknown"
+                                or quality["hdr"] == "unknown"
+                            ):
+                                continue
+                            episode_qualities.append(quality)
+                        episodes_with_metadata += len(episode_qualities)
+
+                        # Never silently skip episodes: every episode must have
+                        # readable resolution and HDR before a comparison.
+                        if len(episode_qualities) != len(episodes):
+                            missing = len(episodes) - len(episode_qualities)
+                            episodes_unavailable += missing
                             limitations.append(
-                                f"{item.name}: episodes have no video MediaStreams; cannot compare quality"
+                                f"{item.name}: {missing} of {len(episodes)} episodes "
+                                "have incomplete video metadata; skipping upgrade claim"
                             )
                             continue
-                        episodes_checked += len(episode_qualities)
-                        # A release can only be claimed as an upgrade for the
-                        # whole series when every episode has known quality
-                        # and the release improves on all of them.
-                        if any(
-                            q["resolution"] == "unknown" or q["hdr"] == "unknown"
-                            for q in episode_qualities
-                        ):
-                            limitations.append(
-                                f"{item.name}: incomplete episode metadata; skipping upgrade claim"
-                            )
-                            continue
+                        # Every episode must improve; a mixed-quality series
+                        # cannot be upgraded by a single release.
                         is_upgrade = all(
                             self._is_quality_upgrade(q, a) for q in episode_qualities
                         )
@@ -306,23 +346,27 @@ class AutomationTasks:
                     )
                     errors += 1
 
-            partial_failure = errors > 0 and errors < len(searchable[:50])
+            attempted = len(searchable[:50])
+            status = self._execution_status(attempted, errors)
+            partial_failure = status == "partial_failure"
             return TaskResult(
                 task_name="check_library_quality",
-                success=errors == 0,
+                success=status == "success",
                 started_at=started,
                 finished_at=datetime.now(timezone.utc).isoformat(),
                 details={
-                    "items_checked": len(searchable[:50]),
+                    "items_checked": attempted,
                     "potential_upgrades": len(upgrades),
                     "errors": errors,
                     "partial_failure": partial_failure,
+                    "execution_status": status,
                     "upgrades": upgrades[:10],
                     "episodes_checked": episodes_checked,
+                    "episodes_with_metadata": episodes_with_metadata,
                     "episodes_unavailable": episodes_unavailable,
                     "limitations": limitations[:10],
                 },
-                error=f"{errors} item(s) failed" if partial_failure else None,
+                error=self._execution_error(status, errors),
             )
         except Exception as e:
             return TaskResult(
@@ -330,7 +374,8 @@ class AutomationTasks:
                 success=False,
                 started_at=started,
                 finished_at=datetime.now(timezone.utc).isoformat(),
-                error=str(e),
+                details={"execution_status": "total_failure", "errors": 1},
+                error=str(e) or "check_library_quality failed",
             )
 
     async def _notify_new_release(self, item_name: str, torrent) -> None:
@@ -369,6 +414,47 @@ class AutomationTasks:
             priority="default",
             tags="ukrainian_audio",
         )
+
+    @staticmethod
+    def _execution_status(attempted: int, errors: int) -> str:
+        """Classify a task as success, partial failure, or total failure."""
+        if errors == 0:
+            return "success"
+        if attempted > 0 and errors >= attempted:
+            return "total_failure"
+        return "partial_failure"
+
+    @staticmethod
+    def _execution_error(status: str, errors: int) -> str | None:
+        """Always describe a failed execution in the result."""
+        if status == "success":
+            return None
+        if status == "total_failure":
+            return f"all {errors} attempted item(s) failed"
+        return f"{errors} item(s) failed"
+
+    @staticmethod
+    def _release_coverage(torrent) -> str:
+        """Classify a release as a complete series, a season, or an episode.
+
+        Only explicit metadata is trusted. A name without a recognisable
+        season/episode marker is 'unknown' and must not be used to claim a
+        series-wide improvement.
+        """
+        name = str(getattr(torrent, "name", "") or "")
+        if not name:
+            return "unknown"
+        if _EPISODE_TAG_RE.search(name):
+            # Even within a pack, an episode tag means the release is scoped
+            # to an episode unless a complete-series marker is also present.
+            if _COMPLETE_SERIES_RE.search(name):
+                return "series"
+            return "episode"
+        if _COMPLETE_SERIES_RE.search(name) or _SEASON_RANGE_RE.search(name):
+            return "series"
+        if _SEASON_TAG_RE.search(name):
+            return "season"
+        return "unknown"
 
     # --- Quality comparison helpers ---
 

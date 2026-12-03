@@ -418,8 +418,8 @@ class TestSeriesEpisodeQuality:
             return_value=best or self._make_best_torrent("2160p")
         )
 
-    def _make_best_torrent(self, resolution, hdr="SDR"):
-        t = _make_torrent(resolution=resolution)
+    def _make_best_torrent(self, resolution, hdr="SDR", name="Series.Complete.S01-S03.2160p"):
+        t = _make_torrent(resolution=resolution, name=name)
         t.analysis.resolution = resolution
         t.analysis.hdr = hdr
         return t
@@ -455,11 +455,15 @@ class TestSeriesEpisodeQuality:
         automation.jf.get_episodes = AsyncMock(return_value=[
             self._episode(1920, 1080, "SDR")
         ])
+        # A whole-series claim requires a release that actually covers the
+        # series; an episode-only release must never qualify.
         automation.utp.search_by_tmdb = AsyncMock(return_value=[_make_torrent(
             resolution="1080p"
         )])
         automation.search.get_best_release = MagicMock(
-            return_value=self._make_best_torrent(resolution="2160p")
+            return_value=self._make_best_torrent(
+                resolution="2160p", name="Series.Complete.S01-S03.2160p"
+            )
         )
         result = await automation.check_library_quality()
         assert result.details["items_checked"] == 1
@@ -505,6 +509,9 @@ class TestSeriesEpisodeQuality:
         automation.jf.get_library_items = AsyncMock(return_value=[self._series()])
         automation.jf.get_episodes = AsyncMock(return_value=[])
         automation.utp.search_by_tmdb = AsyncMock(return_value=[_make_torrent()])
+        automation.search.get_best_release = MagicMock(
+            return_value=self._make_best_torrent("2160p")
+        )
         result = await automation.check_library_quality()
         assert result.details["potential_upgrades"] == 0
         assert result.details["episodes_unavailable"] == 1
@@ -516,7 +523,9 @@ class TestSeriesEpisodeQuality:
             Exception("Jellyfin down"), [self._episode()],
         ])
         automation.utp.search_by_tmdb = AsyncMock(return_value=[_make_torrent()])
-        automation.search.get_best_release = MagicMock(return_value=_make_torrent())
+        automation.search.get_best_release = MagicMock(
+            return_value=self._make_best_torrent("2160p")
+        )
         result = await automation.check_library_quality()
         assert result.success is False
         assert result.details["errors"] >= 1
@@ -529,6 +538,181 @@ class TestSeriesEpisodeQuality:
             self._episode(1920, 1080), self._episode(3840, 2160),
         ])
         automation.utp.search_by_tmdb = AsyncMock(return_value=[_make_torrent()])
-        automation.search.get_best_release = MagicMock(return_value=_make_torrent())
+        automation.search.get_best_release = MagicMock(
+            return_value=self._make_best_torrent("2160p")
+        )
         result = await automation.check_library_quality()
         assert result.details["episodes_checked"] == 2
+
+
+class TestExecutionStatus:
+    """Task results must distinguish success, partial and total failure."""
+
+    @staticmethod
+    def _movie_items(count):
+        return [_make_item(tmdb_id=str(i), name=f"Movie {i}") for i in range(count)]
+
+    async def test_all_items_successful(self, automation):
+        automation.jf.get_library_items = AsyncMock(return_value=self._movie_items(2))
+        automation.utp.search_by_tmdb = AsyncMock(return_value=[_make_torrent()])
+        result = await automation.detect_new_releases()
+        assert result.details["execution_status"] == "success"
+        assert result.success is True
+        assert result.error is None
+
+    async def test_one_item_fails_others_succeed(self, automation):
+        automation.jf.get_library_items = AsyncMock(return_value=self._movie_items(2))
+        automation.utp.search_by_tmdb = AsyncMock(
+            side_effect=[Exception("API error"), [_make_torrent()]]
+        )
+        result = await automation.detect_new_releases()
+        assert result.details["execution_status"] == "partial_failure"
+        assert result.details["partial_failure"] is True
+        assert result.success is False
+        assert result.error is not None
+
+    async def test_all_items_fail_is_total_failure(self, automation):
+        automation.jf.get_library_items = AsyncMock(return_value=self._movie_items(2))
+        automation.utp.search_by_tmdb = AsyncMock(
+            side_effect=[Exception("API error"), Exception("API error")]
+        )
+        result = await automation.detect_new_releases()
+        assert result.details["execution_status"] == "total_failure"
+        assert result.details["partial_failure"] is False
+        assert result.success is False
+        assert "all 2" in result.error
+
+    async def test_empty_library_is_success(self, automation):
+        automation.jf.get_library_items = AsyncMock(return_value=[])
+        result = await automation.detect_new_releases()
+        assert result.details["execution_status"] == "success"
+        assert result.success is True
+        assert result.error is None
+
+    async def test_outer_library_exception_is_total_failure(self, automation):
+        automation.jf.get_library_items = AsyncMock(
+            side_effect=Exception("Connection refused")
+        )
+        result = await automation.detect_new_releases()
+        assert result.details["execution_status"] == "total_failure"
+        assert result.success is False
+        assert "Connection refused" in result.error
+
+    async def test_quality_check_all_items_fail(self, automation):
+        automation.jf.get_library_items = AsyncMock(return_value=self._movie_items(2))
+        automation.utp.search_by_tmdb = AsyncMock(
+            side_effect=[Exception("Jellyfin API error"), Exception("Jellyfin API error")]
+        )
+        result = await automation.check_library_quality()
+        assert result.details["execution_status"] == "total_failure"
+        assert result.details["errors"] == 2
+        assert result.success is False
+        assert result.error is not None
+
+    async def test_quality_check_outer_exception_has_description(self, automation):
+        automation.jf.get_library_items = AsyncMock(
+            side_effect=Exception("Connection refused")
+        )
+        result = await automation.check_library_quality()
+        assert result.details["execution_status"] == "total_failure"
+        assert "Connection refused" in result.error
+
+    async def test_quality_check_empty_library_is_success(self, automation):
+        automation.jf.get_library_items = AsyncMock(return_value=[])
+        result = await automation.check_library_quality()
+        assert result.details["execution_status"] == "success"
+        assert result.success is True
+
+
+class TestSeriesCoverage:
+    """Release coverage must be established before a series-wide claim."""
+
+    @staticmethod
+    def _prepare(automation, episodes, release_name):
+        series = MagicMock()
+        series.tmdb_id = "77"
+        series.name = "Test Series"
+        series.type = "Series"
+        series.path = "/series/Test.Series"
+        series.media_streams = []
+        automation.jf.get_library_items = AsyncMock(return_value=[series])
+        automation.jf.get_episodes = AsyncMock(return_value=episodes)
+        automation.utp.search_by_tmdb = AsyncMock(return_value=[_make_torrent()])
+        best = _make_torrent(name=release_name)
+        best.analysis.resolution = "2160p"
+        best.analysis.hdr = "SDR"
+        automation.search.get_best_release = MagicMock(return_value=best)
+
+    @staticmethod
+    def _episode(width=1920, height=1080, hdr="SDR", streams=True):
+        ep = {"Id": "ep", "Name": "Ep", "Type": "Episode"}
+        if streams:
+            ep["MediaStreams"] = [{
+                "Type": "Video", "Width": width, "Height": height,
+                "VideoRangeType": hdr,
+            }]
+        return ep
+
+    async def test_all_episodes_have_valid_metadata(self, automation):
+        self._prepare(automation, [self._episode(), self._episode()],
+                      "Series.Complete.S01-S03.2160p")
+        result = await automation.check_library_quality()
+        assert result.details["episodes_checked"] == 2
+        assert result.details["episodes_with_metadata"] == 2
+        assert result.details["potential_upgrades"] == 1
+
+    async def test_one_episode_missing_mediastreams(self, automation):
+        self._prepare(automation, [self._episode(), self._episode(streams=False)],
+                      "Series.Complete.S01-S03.2160p")
+        result = await automation.check_library_quality()
+        assert result.details["episodes_checked"] == 2
+        assert result.details["episodes_with_metadata"] == 1
+        assert result.details["potential_upgrades"] == 0
+        assert any("1 of 2 episodes" in x for x in result.details["limitations"])
+
+    async def test_one_episode_unknown_hdr(self, automation):
+        self._prepare(automation, [self._episode(), self._episode(hdr="")],
+                      "Series.Complete.S01-S03.2160p")
+        result = await automation.check_library_quality()
+        assert result.details["potential_upgrades"] == 0
+        assert result.details["episodes_with_metadata"] == 1
+
+    async def test_multiple_resolutions_no_unsupported_claim(self, automation):
+        self._prepare(automation, [self._episode(), self._episode(3840, 2160, "HDR10")],
+                      "Series.Complete.S01-S03.2160p")
+        result = await automation.check_library_quality()
+        assert result.details["potential_upgrades"] == 0
+        assert result.details["episodes_with_metadata"] == 2
+
+    async def test_individual_episode_release_not_series_upgrade(self, automation):
+        self._prepare(automation, [self._episode()],
+                      "Series.S01E03.2160p")
+        result = await automation.check_library_quality()
+        assert result.details["potential_upgrades"] == 0
+        assert any("covers episode" in x for x in result.details["limitations"])
+
+    async def test_season_release_not_series_upgrade(self, automation):
+        self._prepare(automation, [self._episode()], "Series.S02.2160p")
+        result = await automation.check_library_quality()
+        assert result.details["potential_upgrades"] == 0
+        assert any("covers season" in x for x in result.details["limitations"])
+
+    async def test_unknown_coverage_reports_limitation(self, automation):
+        self._prepare(automation, [self._episode()], "Release.2024.2160p")
+        result = await automation.check_library_quality()
+        assert result.details["potential_upgrades"] == 0
+        assert any("covers unknown" in x for x in result.details["limitations"])
+
+    async def test_empty_episode_list_reports_limitation(self, automation):
+        self._prepare(automation, [], "Series.Complete.S01-S03.2160p")
+        result = await automation.check_library_quality()
+        assert result.details["potential_upgrades"] == 0
+        assert result.details["episodes_unavailable"] == 1
+
+    async def test_jellyfin_api_failure_reports_error(self, automation):
+        self._prepare(automation, [self._episode()], "Series.Complete.S01-S03.2160p")
+        automation.jf.get_episodes = AsyncMock(side_effect=Exception("Jellyfin down"))
+        result = await automation.check_library_quality()
+        assert result.details["errors"] == 1
+        assert result.details["execution_status"] == "total_failure"
+        assert result.error is not None

@@ -1,6 +1,6 @@
 [project]
 name = "utp-jellyfin-bridge"
-version = "2.0.3"
+version = "2.0.4"
 description = "Bridge between Jellyfin and utp.to (UNIT3D) tracker with qBittorrent integration"
 requires-python = ">=3.12"
 dependencies = [
@@ -23,6 +23,12 @@ dev = [
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+# Starlette 1.x emits this at import time unless httpx2 is installed. The
+# project intentionally stays on the locked httpx 0.28 client, so filter only
+# this exact deprecation (no broad warning suppression).
+filterwarnings = [
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated:starlette.exceptions.StarletteDeprecationWarning",
+]
 
 [tool.coverage.run]
 source = ["."]

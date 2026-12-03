@@ -1,7 +1,11 @@
 """Tests for image_provider.py — SSRF protection, image extraction."""
+import asyncio
 import pytest
 import socket
-import httpx
+import ssl
+import httpcore
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import AsyncMock, MagicMock, patch
 from image_provider import (
     ImageProvider,
@@ -586,3 +590,226 @@ class TestConnectionLifecycle:
                 result = await provider.fetch_image("https://image.tmdb.org/a.jpg")
             assert (result is not None) is expect_ok, status
             assert response.stream.closed is True, f"stream leaked on status {status}"
+
+
+class _RecordingBackend:
+    """Records the dial target, then dials a local test server instead."""
+
+    def __init__(self, port: int):
+        self.port = port
+        self.connect_calls: list[tuple[str, int]] = []
+        self.delegate = httpcore.AnyIOBackend()
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None,
+                          socket_options=None):
+        self.connect_calls.append((host, port))
+        # The production code must have chosen the validated IP here; the
+        # real socket goes to our local server so no external network is used.
+        return await self.delegate.connect_tcp(
+            host="127.0.0.1", port=self.port, timeout=timeout,
+            local_address=local_address, socket_options=socket_options,
+        )
+
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        return await self.delegate.connect_unix_socket(
+            path=path, timeout=timeout, socket_options=socket_options
+        )
+
+    async def sleep(self, seconds):
+        return await self.delegate.sleep(seconds)
+
+
+class _RecordingHTTPServer(HTTPServer):
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), _RecordingHandler)
+        self.requests: list[tuple[str, str]] = []
+
+    @property
+    def port(self) -> int:
+        return self.server_address[1]
+
+
+class _RecordingHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler API
+        self.server.requests.append((self.path, self.headers.get("Host", "")))
+        if self.path == "/redirect":
+            body = b""
+            self.send_response(302)
+            self.send_header("Location", "http://img.utp.to/next.png")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = b"jpeg-bytes"
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        pass  # Keep test output clean.
+
+
+@pytest.fixture
+def local_server():
+    server = _RecordingHTTPServer()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+class TestRealPinnedConnection:
+    """Exercise the real httpcore connection with a controlled backend."""
+
+    @staticmethod
+    def _patch_backend(backend):
+        # _PinnedIPBackend resolves its delegate through this attribute.
+        return patch("image_provider.httpcore.AnyIOBackend", return_value=backend)
+
+    async def test_tcp_uses_validated_ip_and_original_host(self, provider, local_server):
+        """The socket dial and HTTP Host header must reflect the right values."""
+        backend = _RecordingBackend(local_server.port)
+        seen_dns = []
+
+        async def fake_resolve(host):
+            seen_dns.append(host)
+            return ["93.184.216.34"]  # validated public IP, never re-resolved
+
+        with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(
+            side_effect=fake_resolve
+        )), patch("socket.getaddrinfo", side_effect=AssertionError("unexpected DNS")), \
+                self._patch_backend(backend):
+            result = await provider.fetch_image("http://image.tmdb.org/p.jpg")
+
+        assert result == (b"jpeg-bytes", "image/jpeg")
+        assert backend.connect_calls == [("93.184.216.34", 80)]
+        assert seen_dns == ["image.tmdb.org"]
+        assert local_server.requests == [("/p.jpg", "image.tmdb.org")]
+
+    async def test_real_tls_sni_and_verification_config(self, provider):
+        """httpcore must derive SNI from the original hostname, not the IP."""
+        captured = {}
+
+        class FakeTLSStream:
+            def get_extra_info(self, name):
+                return None
+
+            async def write(self, data, timeout=None):
+                captured.setdefault("written", bytearray()).extend(data)
+
+            async def read(self, max_bytes=65536, timeout=None):
+                raise OSError("TLS intercepted")
+
+            async def start_tls(self, ssl_context, server_hostname, timeout=None):
+                captured["server_hostname"] = server_hostname
+                captured["ssl_context"] = ssl_context
+                return self
+
+            async def aclose(self):
+                captured["closed"] = True
+
+        class TLSBackend:
+            def __init__(self):
+                self.connect_calls = []
+
+            async def connect_tcp(self, host, port, timeout=None, local_address=None,
+                                  socket_options=None):
+                self.connect_calls.append((host, port))
+                return FakeTLSStream()
+
+            async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+                raise AssertionError("unix socket not expected")
+
+            async def sleep(self, seconds):
+                return None
+
+        backend = TLSBackend()
+        with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(
+            return_value=["93.184.216.34"]
+        )), self._patch_backend(backend):
+            assert await provider.fetch_image("https://image.tmdb.org/p.jpg") is None
+
+        assert backend.connect_calls == [("93.184.216.34", 443)]
+        assert captured["server_hostname"] == "image.tmdb.org"
+        assert captured["ssl_context"].check_hostname is True
+        assert captured["ssl_context"].verify_mode == ssl.CERT_REQUIRED
+        assert captured.get("closed") is True
+
+    async def test_redirect_pins_each_hop_independently(self, provider, local_server):
+        backend = _RecordingBackend(local_server.port)
+        answers = [["93.184.216.34"], ["8.8.8.8"]]
+
+        with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(
+            side_effect=answers
+        )), self._patch_backend(backend):
+            result = await provider.fetch_image("http://image.tmdb.org/redirect")
+
+        assert result == (b"jpeg-bytes", "image/jpeg")
+        assert backend.connect_calls == [
+            ("93.184.216.34", 80), ("8.8.8.8", 80)
+        ]
+        assert local_server.requests == [
+            ("/redirect", "image.tmdb.org"), ("/next.png", "img.utp.to")
+        ]
+
+    async def test_network_error_closes_connection(self, provider):
+        original_aclose = httpcore.AsyncHTTPConnection.aclose
+        closed = []
+
+        async def spy_aclose(self):
+            closed.append(self)
+            await original_aclose(self)
+
+        class FailingBackend:
+            async def connect_tcp(self, host, port, timeout=None, local_address=None,
+                                  socket_options=None):
+                raise httpcore.ConnectError("simulated network failure")
+
+            async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+                raise AssertionError("unix socket not expected")
+
+            async def sleep(self, seconds):
+                return None
+
+        with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(
+            return_value=["93.184.216.34"]
+        )), self._patch_backend(FailingBackend()), patch.object(
+            httpcore.AsyncHTTPConnection, "aclose", spy_aclose
+        ):
+            assert await provider.fetch_image("http://image.tmdb.org/p.jpg") is None
+        assert len(closed) == 1
+
+    async def test_cancellation_closes_connection(self, provider):
+        original_aclose = httpcore.AsyncHTTPConnection.aclose
+        closed = []
+
+        async def spy_aclose(self):
+            closed.append(self)
+            await original_aclose(self)
+
+        class CancellingBackend:
+            async def connect_tcp(self, host, port, timeout=None, local_address=None,
+                                  socket_options=None):
+                raise asyncio.CancelledError()
+
+            async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+                raise AssertionError("unix socket not expected")
+
+            async def sleep(self, seconds):
+                return None
+
+        with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(
+            return_value=["93.184.216.34"]
+        )), self._patch_backend(CancellingBackend()), patch.object(
+            httpcore.AsyncHTTPConnection, "aclose", spy_aclose
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await provider.fetch_image("http://image.tmdb.org/p.jpg")
+        assert len(closed) == 1

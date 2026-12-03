@@ -1,4 +1,4 @@
-# UTP ↔ Jellyfin Bridge v2.0.3
+# UTP ↔ Jellyfin Bridge v2.0.4
 
 A bridge between Jellyfin and the utp.to (UNIT3D) tracker, providing advanced torrent search, release comparison, quality analysis, qBittorrent integration, and automated monitoring.
 
@@ -34,7 +34,7 @@ All optional integrations are disabled when their URL and API key environment va
 ### Automation
 - **Library refresh** — periodically syncs Jellyfin library cache (enabled by default)
 - **New release detection** — monitors for new releases matching your library (disabled by default)
-- **Quality monitoring** — checks if better versions are available, comparing actual library quality (disabled by default)
+- **Quality monitoring** — checks if better versions are available, comparing actual library quality (disabled by default); TV series are compared episode-by-episode and only complete-series releases can support a series-wide upgrade claim
 - **Notifications** — alerts for new releases, 4K, Ukrainian audio (disabled by default)
 - Release detection state is persisted to disk and survives application restarts
 - Automatic torrent downloading is **disabled by default** and must be explicitly enabled
@@ -243,7 +243,8 @@ Always public:
 ### CSRF Protection
 
 - Session cookies use `HttpOnly` + `SameSite=Strict` to prevent CSRF attacks
-- Session-authenticated POST/PUT/PATCH/DELETE requests **must** present a valid `Origin` header matching the effective origin (scheme, host, and port). Missing, `null`, malformed, or cross-origin values are rejected with HTTP 403. Behind a trusted proxy, only `TRUSTED_PROXY_HOSTS` may supply the effective scheme/host/port
+- Session-authenticated POST/PUT/PATCH/DELETE requests **must** present a valid `Origin` header matching the effective origin (scheme, host, and port), including `POST /api/auth/logout`. Missing, `null`, malformed, or cross-origin values are rejected with HTTP 403. Behind a trusted proxy, only `TRUSTED_PROXY_HOSTS` may supply the effective scheme/host/port
+- Logout is idempotent: an expired or absent session still returns 200 and clears the cookie. API-key clients remain unaffected
 - API key authentication uses headers (not cookies) and does not require an Origin header, so legitimate programmatic clients continue to work
 - No API keys are exposed in frontend JavaScript, URLs, or localStorage
 
@@ -254,7 +255,7 @@ The image proxy (`/img/proxy`) implements defense-in-depth SSRF protection:
 - **Hostname allowlist:** Only known image hosts (TMDB, UTOPIA) plus configurable extras
 - **IP validation:** Only globally routable addresses pass; loopback, private, link-local, shared (100.64/10), benchmarking, documentation, reserved, multicast, unspecified, and IPv4-mapped IPv6 addresses are rejected. Applies identically to IP literals and every DNS answer
 - **DNS resolution validation:** Resolves hostnames and checks *every* DNS record
-- **DNS rebinding prevention:** The TCP connection is pinned to a validated IP; DNS is never re-resolved between validation and connect. TLS SNI/certificate verification still uses the original hostname
+- **DNS rebinding prevention:** The TCP connection is pinned to a validated IP; DNS is never re-resolved between validation and connect. TLS SNI/certificate verification still uses the original hostname. Regression tests exercise the real `httpcore.AsyncHTTPConnection` path against a local controlled backend, verifying the dialed IP, HTTP `Host` header, TLS SNI hostname, certificate-verification settings, independent redirect pinning, and connection cleanup on network errors/cancellation
 - **Manual redirect handling:** Redirects are disabled at HTTP level; limited to 5 hops, each independently validated and pinned to its own validated IP
 - **Protocol restriction:** Only HTTP and HTTPS allowed
 - **Content-type validation:** Response must be an image type; malformed/missing `Content-Length` is ignored in favor of streaming enforcement
@@ -345,16 +346,16 @@ uv run pytest tests/test_server_auth.py -v
 uv run pytest tests/test_image_provider.py -v
 ```
 
-Tests use mocks for all external services (UTOPIA, Jellyfin, qBittorrent, integrations). No real credentials are required.
+Tests use mocks for all external services (UTOPIA, Jellyfin, qBittorrent, integrations), except the pinned-connection regression tests, which use a local test HTTP server with a controlled httpcore network backend. No real credentials, external websites, or public DNS are required. The known Starlette/httpx TestClient deprecation is filtered narrowly in `pyproject.toml` rather than by upgrading the locked client.
 
 CI additionally runs a **Docker runtime smoke test**: it builds the image, starts a real container with test-only credentials, waits for `/health` to return 200, verifies an unauthenticated protected endpoint returns 401, collects logs on failure, and always removes the container. No external Jellyfin/UTOPIA/qBittorrent services are needed. The health endpoint does not depend on those integrations.
 
 ### Test Coverage
 
-- **test_server_auth.py** — Authentication, authorization, session management, fail-secure behavior
-- **test_image_provider.py** — SSRF protection (IPs, DNS, redirects, size, content-type), image extraction
+- **test_server_auth.py** — Authentication, authorization, session management, CSRF origin checks (including logout), fail-secure behavior
+- **test_image_provider.py** — SSRF protection (IPs, DNS, redirects, size, content-type), real pinned-connection verification (dial IP, Host, SNI, TLS verification config, redirect pinning, cleanup), image extraction
 - **test_integration_manager.py** — All integrations, health checks, disabled vs unhealthy, timeouts
-- **test_automation.py** — Release detection, state persistence, quality comparison, partial failures
+- **test_automation.py** — Release detection, state persistence, episode-level quality comparison, release-coverage classification, three-state failure classification
 - **test_task_scheduler.py** — Overlap prevention, cancellation, task toggling, history
 - **test_qbittorrent_client.py** — Auth, session renewal, torrent operations
 - **test_utp_client.py** — API failures, retries, caching, stats
@@ -384,7 +385,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed design documentation.
 - No dedicated categories/types/resolutions list endpoints in UTOPIA API
 - Quality scoring is heuristic-based (resolution, codec, HDR, audio, source) and may not match subjective quality
 - Release detection state is file-based (JSON) — not suitable for multi-instance deployments without shared storage
-- Library quality comparison uses Jellyfin `MediaStreams` metadata (resolution from video dimensions, HDR from video range/color transfer). Movies use their own streams; TV series are inspected episode-by-episode (paginated) and an upgrade is only claimed for the whole series when every episode has known quality that the release improves on. Missing episodes/streams are reported as limitations rather than guessed; individual failures are counted as partial failures. Unknown characteristics are never treated as SDR or a known resolution. Audio stream details are available in `MediaStreams` but are not yet part of the upgrade score.
+- Library quality comparison uses Jellyfin `MediaStreams` metadata (resolution from video dimensions, HDR from video range/color transfer). Movies use their own streams; TV series are inspected episode-by-episode (paginated) and an upgrade is only claimed for the whole series when every episode has known quality that the release improves on **and** the release metadata identifies a complete series. Season-only, individual-episode, and unrecognised release coverage are reported as limitations, never as series-wide upgrades. Missing episodes/streams are reported as limitations rather than guessed; individual failures are counted as partial or total failures. Unknown characteristics are never treated as SDR or a known resolution. Audio stream details are available in `MediaStreams` but are not yet part of the upgrade score.
 
 ## License
 

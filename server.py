@@ -167,7 +167,7 @@ async def lifespan(app: FastAPI):
     logger.info("Bridge stopped")
 
 
-app = FastAPI(title="UTP ↔ Jellyfin Bridge", version="2.0.3", lifespan=lifespan)
+app = FastAPI(title="UTP ↔ Jellyfin Bridge", version="2.0.4", lifespan=lifespan)
 templates = Jinja2Templates(directory="templates")
 
 # Optional CORS
@@ -453,9 +453,18 @@ async def api_login(request: Request):
 
 @app.post("/api/auth/logout")
 async def api_logout(
+    request: Request,
     session: str | None = Cookie(None, alias="utp_admin_session"),
 ):
-    """Destroy the admin session."""
+    """Destroy the admin session.
+
+    Session-authenticated logout is a state-changing operation, so it requires
+    the same explicit same-origin Origin header as other session writes. An
+    invalid/expired session still gets an idempotent 200 with cookie deletion.
+    """
+    if _check_session(session):
+        if not _origin_allowed(request, request.headers.get("origin")):
+            raise HTTPException(status_code=403, detail="Cross-origin request rejected")
     if session:
         _sessions.pop(session, None)
     response = JSONResponse({"success": True})
@@ -1060,7 +1069,7 @@ async def img_proxy(url: str, _auth=Depends(require_admin)):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "version": "2.0.3"}
+    return {"status": "ok", "version": "2.0.4"}
 
 
 @app.get("/api/stats")
