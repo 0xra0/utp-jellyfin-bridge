@@ -121,10 +121,10 @@ class TestDetectNewReleases:
             side_effect=[Exception("API error"), [_make_torrent()]]
         )
         result = await automation.detect_new_releases()
-        assert result.success is True  # Partial failure still reports success
+        assert result.success is False  # Partial failures are not full success
         assert result.details["errors"] == 1
         assert result.details["partial_failure"] is True
-        assert result.error is not None  # Error message present
+        assert result.error is not None  # Error message preserved
 
     async def test_all_items_fail(self, automation):
         """When all items fail, it's still a partial failure (not total crash)."""
@@ -141,6 +141,9 @@ class TestDetectNewReleases:
 class TestCheckLibraryQuality:
     async def test_quality_check_success(self, automation):
         item = _make_item()
+        item.media_streams = [{
+            "Type": "Video", "Width": 1920, "Height": 1080, "VideoRange": "SDR",
+        }]
         automation.jf.get_library_items = AsyncMock(return_value=[item])
 
         best = _make_torrent(id="best", name="Movie.2024.2160p.HDR10")
@@ -182,6 +185,9 @@ class TestCheckLibraryQuality:
     async def test_quality_check_hdr_upgrade(self, automation):
         """Same resolution but HDR upgrade should be detected."""
         item = _make_item(name="Test Movie 1080p")  # 1080p SDR
+        item.media_streams = [{
+            "Type": "Video", "Width": 1920, "Height": 1080, "VideoRange": "SDR",
+        }]
         automation.jf.get_library_items = AsyncMock(return_value=[item])
 
         best = _make_torrent(id="best", name="Movie.2024.1080p.HDR10")
@@ -213,6 +219,7 @@ class TestCheckLibraryQuality:
         automation.search.get_best_release = MagicMock(return_value=best)
 
         result = await automation.check_library_quality()
+        assert result.success is False
         assert result.details["errors"] == 1
         assert result.details["partial_failure"] is True
 
@@ -238,10 +245,11 @@ class TestCheckLibraryQuality:
         assert q["hdr"] == "Dolby Vision"
 
     def test_infer_item_quality_no_tags(self, automation):
+        """Unknown metadata must stay unknown, never assumed to be SDR."""
         item = _make_item(name="Test Movie")
         q = automation._infer_item_quality(item)
-        assert q["resolution"] is None
-        assert q["hdr"] == "SDR"
+        assert q["resolution"] == "unknown"
+        assert q["hdr"] == "unknown"
 
     def test_is_quality_upgrade_resolution(self, automation):
         """Higher resolution should be an upgrade."""
@@ -274,3 +282,126 @@ class TestCheckLibraryQuality:
         best.resolution = "1080p"
         best.hdr = "SDR"
         assert automation._is_quality_upgrade(current, best) is False
+
+
+class TestStatePersistence:
+    """State dir is injectable, consistent and resilient to corruption."""
+
+    def test_state_dir_injection_resolves_file_consistent(self, tmp_path):
+        auto = AutomationTasks(
+            MagicMock(), MagicMock(), MagicMock(), MagicMock(), MagicMock(),
+            state_dir=tmp_path,
+        )
+        assert auto.state_dir == tmp_path
+        assert auto.state_file == tmp_path / "seen_releases.json"
+
+    def test_state_survives_restart_with_injected_dir(self, tmp_path):
+        kwargs = (MagicMock(), MagicMock(), MagicMock(), MagicMock(), MagicMock())
+        first = AutomationTasks(*kwargs, state_dir=tmp_path)
+        first._seen_releases = {"123": {"t1", "t2"}}
+        first._save_state()
+        second = AutomationTasks(*kwargs, state_dir=tmp_path)
+        assert second._seen_releases == {"123": {"t1", "t2"}}
+
+    def test_corrupted_state_does_not_break_startup(self, tmp_path, caplog):
+        (tmp_path / "seen_releases.json").write_text("{not-json")
+        auto = AutomationTasks(
+            MagicMock(), MagicMock(), MagicMock(), MagicMock(), MagicMock(),
+            state_dir=tmp_path,
+        )
+        assert auto._seen_releases == {}
+        assert "corrupt" in caplog.text.lower() or "failed" in caplog.text.lower()
+
+    def test_invalid_state_structure_ignored(self, tmp_path):
+        (tmp_path / "seen_releases.json").write_text('["not", "a", "dict"]')
+        auto = AutomationTasks(
+            MagicMock(), MagicMock(), MagicMock(), MagicMock(), MagicMock(),
+            state_dir=tmp_path,
+        )
+        assert auto._seen_releases == {}
+
+    def test_atomic_save_leaves_no_temp_files(self, tmp_path):
+        auto = AutomationTasks(
+            MagicMock(), MagicMock(), MagicMock(), MagicMock(), MagicMock(),
+            state_dir=tmp_path,
+        )
+        auto._seen_releases = {"123": {"t1"}}
+        auto._save_state()
+        assert json.loads((tmp_path / "seen_releases.json").read_text()) == {"123": ["t1"]}
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["seen_releases.json"]
+
+
+class TestMediaStreamQuality:
+    """Quality comes from Jellyfin MediaStreams, not release-name guessing."""
+
+    def _stream_item(self, streams):
+        item = _make_item(name="Movie (2024)")
+        item.media_streams = streams
+        return item
+
+    def _video_stream(self, **overrides):
+        stream = {
+            "Type": "Video", "Width": 1920, "Height": 1080,
+            "Codec": "h264", "VideoRange": "SDR", "VideoRangeType": "SDR",
+        }
+        stream.update(overrides)
+        return stream
+
+    def test_720p_to_1080p_from_streams(self, automation):
+        item = self._stream_item([self._video_stream(Width=1280, Height=720)])
+        quality = automation._infer_item_quality(item)
+        assert quality["resolution"] == "720p"
+        best = MagicMock(resolution="1080p", hdr="SDR")
+        assert automation._is_quality_upgrade(quality, best) is True
+
+    def test_1080p_to_2160p_from_streams(self, automation):
+        item = self._stream_item([self._video_stream()])
+        quality = automation._infer_item_quality(item)
+        assert quality["resolution"] == "1080p"
+        best = MagicMock(resolution="2160p", hdr="SDR")
+        assert automation._is_quality_upgrade(quality, best) is True
+
+    def test_sdr_to_hdr_from_streams(self, automation):
+        stream = self._video_stream(
+            VideoRange="HDR10", VideoRangeType="HDR10", ColorTransfer="smpte2084"
+        )
+        quality = automation._infer_item_quality(self._stream_item([stream]))
+        assert quality["hdr"] == "HDR10"
+        assert quality["resolution"] == "1080p"
+
+    def test_dolby_vision_detection_from_streams(self, automation):
+        stream = self._video_stream(
+            VideoRangeType="DV", DolbyVision=True,
+        )
+        quality = automation._infer_item_quality(self._stream_item([stream]))
+        assert "Dolby Vision" in quality["hdr"]
+
+    def test_missing_metadata_is_unknown(self, automation):
+        quality = automation._infer_item_quality(self._stream_item([]))
+        assert quality["resolution"] == "unknown"
+        assert quality["hdr"] == "unknown"
+
+    def test_unknown_metadata_does_not_trigger_hdr_upgrade(self, automation):
+        quality = {"resolution": "1080p", "hdr": "unknown"}
+        best = MagicMock(resolution="1080p", hdr="HDR10")
+        assert automation._is_quality_upgrade(quality, best) is False
+
+    def test_unknown_resolution_no_false_upgrade(self, automation):
+        quality = {"resolution": "unknown", "hdr": "unknown"}
+        best = MagicMock(resolution="720p", hdr="SDR")
+        assert automation._is_quality_upgrade(quality, best) is False
+
+    def test_incorrect_filename_does_not_override_streams(self, automation):
+        """A misleading release name must not override real MediaStreams."""
+        item = _make_item(name="Movie.2024.2160p.HDR10")
+        item.media_streams = [self._video_stream(Width=1280, Height=720)]
+        quality = automation._infer_item_quality(item)
+        assert quality["resolution"] == "720p"
+        assert quality["hdr"] == "SDR"
+
+    def test_filename_fallback_when_no_streams(self, automation):
+        item = _make_item(name="Movie.2024.2160p.HDR10")
+        item.media_streams = None
+        quality = automation._infer_item_quality(item)
+        assert quality["resolution"] == "2160p"
+        assert quality["hdr"] == "HDR10"

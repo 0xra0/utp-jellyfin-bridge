@@ -1,4 +1,4 @@
-# UTP ↔ Jellyfin Bridge v2.0.1
+# UTP ↔ Jellyfin Bridge v2.0.2
 
 A bridge between Jellyfin and the utp.to (UNIT3D) tracker, providing advanced torrent search, release comparison, quality analysis, qBittorrent integration, and automated monitoring.
 
@@ -78,8 +78,13 @@ uv run uvicorn server:app --host 0.0.0.0 --port 8504
 ### Docker
 
 ```bash
-docker compose up -d
+# Fresh install: initialize configuration from the example (contains no secrets)
+cp .env.example .env
+# Edit .env: set UTP_API_TOKEN, ADMIN_API_KEY, Jellyfin and qBittorrent settings
+docker compose up -d --build
 ```
+
+`docker compose config --quiet` validates from a clean checkout once `.env` exists (CI creates it from `.env.example`). The image uses `uv sync --frozen` with the committed `uv.lock`.
 
 The Docker image:
 - Runs as a non-root user (`appuser`, UID 1000)
@@ -100,7 +105,7 @@ QBITTORRENT_PASSWORD=your_password
 QBITTORRENT_SAVE_PATH=/data/Movies
 ```
 
-**Important:** There are no default qBittorrent credentials — you must set `QBITTORRENT_USERNAME` and `QBITTORRENT_PASSWORD` explicitly. The qBittorrent WebUI is not exposed publicly by default in docker-compose.yml. Uncomment the ports section only if you need external access, and ensure credentials are changed from defaults first.
+**Important:** There are no default qBittorrent credentials — you must set `QBITTORRENT_USERNAME` and `QBITTORRENT_PASSWORD` explicitly, and they must match the credentials configured in the qBittorrent WebUI (Settings → WebUI) inside the `qbittorrent` container. On a fresh install, first start qBittorrent, open its WebUI over the internal network (or temporarily publish port 8082 to localhost), set a username/password, then update `.env` and recreate the bridge container. The WebUI is not exposed publicly by default in docker-compose.yml. Uncomment the ports section only if you need external access, and change the default credentials first.
 
 Both containers share the `media-data` volume, so download paths are consistent — qBittorrent downloads to `/data/Movies` and Jellyfin reads from the same path.
 
@@ -126,6 +131,10 @@ All configuration is via environment variables (`.env` file):
 | `ADMIN_API_KEY` | — | API key for admin/mutation endpoints (X-API-Key header) |
 | `ADMIN_PASSWORD` | — | Password for web panel login (falls back to ADMIN_API_KEY) |
 | `SESSION_LIFETIME` | `43200` | Session lifetime in seconds (default: 12 hours) |
+| `LOGIN_RATE_LIMIT` | `10` | Failed login attempts allowed per client within the window |
+| `LOGIN_RATE_WINDOW` | `300` | Login rate-limit window (seconds) |
+| `DEV_ALLOW_LOOPBACK` | `false` | Explicit dev-only unauthenticated loopback access; only applies when no credentials are configured |
+| `TRUSTED_PROXY_HOSTS` | — | Comma-separated proxy IPs allowed to set `X-Forwarded-Proto` for Secure cookies (never for auth) |
 
 ### Server
 
@@ -184,7 +193,11 @@ The bridge uses a dual authentication mechanism:
 
 2. **Session Cookie (web admin panel):** Log in at `/login` with `ADMIN_PASSWORD` (or `ADMIN_API_KEY` if no password is set). The server creates an HttpOnly, SameSite=Strict session cookie. Used for browser-based admin panel access.
 
-**Fail-secure:** If `ADMIN_API_KEY` is not configured, admin endpoints are only accessible from loopback addresses (127.0.0.1, ::1). Remote requests are rejected with 401. This allows convenient local development without compromising production security.
+**Fail-secure:** All sensitive endpoints require valid credentials. There is **no implicit loopback bypass** — a local reverse proxy would otherwise make every request appear to originate from 127.0.0.1 and bypass authentication. For local development without credentials, set `DEV_ALLOW_LOOPBACK=true` explicitly; this only applies when both `ADMIN_API_KEY` and `ADMIN_PASSWORD` are empty and the TCP connection really comes from 127.0.0.1/::1. Never enable it in production.
+
+**Reverse proxies:** Forwarded headers (`X-Forwarded-For`, `X-Real-IP`) are never used for authentication. Only `X-Forwarded-Proto` from an address listed in `TRUSTED_PROXY_HOSTS` is used, and only to decide whether login cookies should carry the `Secure` flag. Configure the proxy to pass `X-Forwarded-Proto: https` when TLS terminates there.
+
+**Login security:** Credentials are accepted only in the POST body (JSON or form) — never in the query string. Comparisons are constant-time; credentials and tokens are never logged. Failed attempts are rate-limited per client (`LOGIN_RATE_LIMIT` / `LOGIN_RATE_WINDOW`, HTTP 429 when exceeded). Sessions expire per `SESSION_LIFETIME` and are invalidated on logout.
 
 ### Protected Endpoints
 
@@ -197,13 +210,21 @@ All mutation endpoints require authentication:
 - `POST /api/tasks/{name}/toggle`
 - `POST /api/cache/clear`
 
-Sensitive GET endpoints require authentication (or loopback):
+Sensitive GET endpoints require authentication:
+- `GET /api/user`
 - `GET /api/stats`
 - `GET /api/tasks`
 - `GET /api/tasks/history`
 - `GET /api/qbittorrent/status`
 - `GET /api/qbittorrent/torrents`
 - `GET /api/integrations`
+- `GET /api/integrations/radarr/movies`
+- `GET /api/integrations/sonarr/series`
+- `GET /api/integrations/prowlarr/search`
+- `GET /api/integrations/seerr/requests`
+- `GET /api/integrations/bazarr/missing`
+- `GET /img/proxy`
+- `GET /admin`
 
 Public endpoints (no auth required):
 - `GET /health`
@@ -216,7 +237,8 @@ Public endpoints (no auth required):
 
 ### CSRF Protection
 
-- Session cookies use `SameSite=Strict` to prevent CSRF attacks
+- Session cookies use `HttpOnly` + `SameSite=Strict` to prevent CSRF attacks
+- Session-authenticated POST/PUT/PATCH/DELETE requests with an `Origin` header must match the server's own origin; cross-origin requests get HTTP 403
 - API key authentication uses headers (not cookies), which are not vulnerable to CSRF
 - No API keys are exposed in frontend JavaScript, URLs, or localStorage
 
@@ -226,13 +248,14 @@ The image proxy (`/img/proxy`) implements defense-in-depth SSRF protection:
 
 - **Hostname allowlist:** Only known image hosts (TMDB, UTOPIA) plus configurable extras
 - **IP validation:** Blocks loopback, private, link-local, reserved, and multicast IPs
-- **DNS resolution validation:** Resolves hostnames and checks all resolved IPs
-- **DNS rebinding prevention:** Validates resolved IPs before connecting
-- **Manual redirect handling:** Redirects are disabled at HTTP level; each redirect destination is independently validated
+- **DNS resolution validation:** Resolves hostnames and checks *every* DNS record
+- **DNS rebinding prevention:** The TCP connection is pinned to a validated IP; DNS is never re-resolved between validation and connect. TLS SNI/certificate verification still uses the original hostname
+- **Manual redirect handling:** Redirects are disabled at HTTP level; limited to 5 hops, each independently validated and pinned to its own validated IP
 - **Protocol restriction:** Only HTTP and HTTPS allowed
-- **Content-type validation:** Response must be an image type
-- **Size limit:** Maximum 10 MiB response
+- **Content-type validation:** Response must be an image type; malformed/missing `Content-Length` is ignored in favor of streaming enforcement
+- **Size limit:** Responses are streamed and aborted as soon as the 10 MiB cap is exceeded
 - **Timeouts:** Separate connect (5s) and read (15s) timeouts
+- **Caching:** Successful images are cached as before; authentication is required to use the proxy
 
 ### XSS Protection
 
@@ -270,7 +293,7 @@ The admin panel uses safe DOM construction (`createElement`, `textContent`) inst
 - `GET /api/best/{tmdb_id}` — Best release for a movie/show
 - `GET /api/torrent/{id}` — Torrent details with full MediaInfo analysis
 - `GET /api/latest` — Latest torrents
-- `GET /api/user` — UTOPIA user info
+- `GET /api/user` — UTOPIA user info *(auth)*
 
 ### qBittorrent
 - `GET /api/qbittorrent/status` — Connection status *(auth)*
@@ -279,13 +302,13 @@ The admin panel uses safe DOM construction (`createElement`, `textContent`) inst
 
 ### Integrations
 - `GET /api/integrations` — All integration statuses *(auth)*
-- `GET /api/integrations/radarr/movies` — Radarr movies
+- `GET /api/integrations/radarr/movies` — Radarr movies *(auth)*
 - `POST /api/integrations/radarr/add?tmdb_id=...` — Add to Radarr *(admin)*
-- `GET /api/integrations/sonarr/series` — Sonarr series
+- `GET /api/integrations/sonarr/series` — Sonarr series *(auth)*
 - `POST /api/integrations/sonarr/add?tvdb_id=...` — Add to Sonarr *(admin)*
-- `GET /api/integrations/prowlarr/search?query=...` — Prowlarr search
-- `GET /api/integrations/seerr/requests` — Seerr requests
-- `GET /api/integrations/bazarr/missing` — Missing subtitles
+- `GET /api/integrations/prowlarr/search?query=...` — Prowlarr search *(auth)*
+- `GET /api/integrations/seerr/requests` — Seerr requests *(auth)*
+- `GET /api/integrations/bazarr/missing` — Missing subtitles *(auth)*
 - `POST /api/notify?title=...&message=...` — Send notification *(admin)*
 
 ### Tasks & Admin
@@ -298,9 +321,9 @@ The admin panel uses safe DOM construction (`createElement`, `textContent`) inst
 
 ### Other
 - `GET /health` — Health check (public)
-- `GET /img/proxy?url=...` — Image proxy (SSRF-protected)
+- `GET /img/proxy?url=...` — Image proxy *(auth)*, SSRF-protected
 
-*(auth)* = requires `X-API-Key` header or session cookie (or loopback if no key configured)
+*(auth)* = requires `X-API-Key` header or session cookie (unauthenticated loopback only with explicit `DEV_ALLOW_LOOPBACK=true`)
 *(admin)* = requires `X-API-Key` header or session cookie
 
 ## Testing
@@ -354,7 +377,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed design documentation.
 - No dedicated categories/types/resolutions list endpoints in UTOPIA API
 - Quality scoring is heuristic-based (resolution, codec, HDR, audio, source) and may not match subjective quality
 - Release detection state is file-based (JSON) — not suitable for multi-instance deployments without shared storage
-- Library quality comparison infers current quality from file names/paths (Jellyfin doesn't expose MediaInfo via API)
+- Library quality comparison uses Jellyfin `MediaStreams` metadata (resolution from video dimensions, HDR from video range/color transfer). When a Jellyfin response omits MediaStreams, it falls back to release-name tags; unknown characteristics are reported explicitly and never treated as SDR or a known resolution, so no false upgrade is emitted. Audio stream details are available in `MediaStreams` but are not yet part of the upgrade score.
 
 ## License
 

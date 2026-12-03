@@ -53,15 +53,31 @@ QB_PASS = os.getenv("QBITTORRENT_PASSWORD", "")
 QB_SAVE_PATH = os.getenv("QBITTORRENT_SAVE_PATH", "/data/Movies")
 
 # Admin API key — required for all admin/mutation/sensitive endpoints.
-# When unset, admin features are only accessible from loopback (127.0.0.1/::1).
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "")
 
 # Admin password for web panel login (session-based auth).
 # If not set, the web admin panel uses ADMIN_API_KEY for login.
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 
+# Explicit opt-in development mode. Off by default: unauthenticated loopback
+# access is NEVER implicit (a local reverse proxy would bypass authentication).
+DEV_ALLOW_LOOPBACK = os.getenv("DEV_ALLOW_LOOPBACK", "false").lower() == "true"
+
+# Comma-separated proxy addresses allowed to supply X-Forwarded-Proto for
+# Secure cookie detection. Forwarded headers are ignored for authentication.
+TRUSTED_PROXY_HOSTS = {
+    h.strip() for h in os.getenv("TRUSTED_PROXY_HOSTS", "").split(",") if h.strip()
+}
+
+# Login brute-force protection: max failed attempts per client within window.
+LOGIN_RATE_LIMIT = int(os.getenv("LOGIN_RATE_LIMIT", "10"))
+LOGIN_RATE_WINDOW = int(os.getenv("LOGIN_RATE_WINDOW", "300"))
+
 # Session lifetime in seconds (default 12 hours)
 SESSION_LIFETIME = int(os.getenv("SESSION_LIFETIME", "43200"))
+
+# Login attempts: client host -> list of failed-attempt timestamps.
+_login_attempts: dict[str, list[float]] = {}
 
 # CORS (if needed for external dashboards)
 CORS_ORIGINS = [
@@ -138,7 +154,7 @@ async def lifespan(app: FastAPI):
     logger.info("Bridge stopped")
 
 
-app = FastAPI(title="UTP ↔ Jellyfin Bridge", version="2.0.1", lifespan=lifespan)
+app = FastAPI(title="UTP ↔ Jellyfin Bridge", version="2.0.2", lifespan=lifespan)
 templates = Jinja2Templates(directory="templates")
 
 # Optional CORS
@@ -191,11 +207,23 @@ def _check_session(session_token: str | None) -> bool:
 
 
 def _is_https(request: Request) -> bool:
-    """Detect HTTPS, including behind a reverse proxy."""
+    """Detect HTTPS. Forwarded headers are trusted only from configured proxies."""
     if request.url.scheme == "https":
         return True
-    forwarded_proto = request.headers.get("x-forwarded-proto", "")
-    return forwarded_proto.lower() == "https"
+    client = request.client
+    if client and client.host in TRUSTED_PROXY_HOSTS:
+        return request.headers.get("x-forwarded-proto", "").lower() == "https"
+    return False
+
+
+def _dev_loopback_allowed(request: Request) -> bool:
+    """Explicit, opt-in local development access only when no key is set."""
+    return (
+        DEV_ALLOW_LOOPBACK
+        and not ADMIN_API_KEY
+        and not ADMIN_PASSWORD
+        and _is_loopback(request)
+    )
 
 
 def require_admin(
@@ -203,49 +231,29 @@ def require_admin(
     api_key: str = Security(_api_key_header),
     session: str | None = Cookie(None, alias="utp_admin_session"),
 ):
-    """Dependency that enforces authentication on admin endpoints.
+    """Enforce authentication on every sensitive endpoint.
 
-    Authentication is accepted via:
-    1. ``X-API-Key`` header matching ``ADMIN_API_KEY`` (programmatic access)
-    2. ``utp_admin_session`` cookie from web panel login (browser access)
-
-    Fail-secure: if ``ADMIN_API_KEY`` is not configured, admin endpoints
-    are only accessible from loopback addresses (local development).
-    Remote requests with no key configured are rejected with 401.
-    """
-    # API key auth (programmatic)
-    if _check_api_key(api_key):
-        return {"method": "api_key"}
-
-    # Session cookie auth (web panel)
-    if _check_session(session):
-        return {"method": "session"}
-
-    # No credentials provided — allow only from loopback if no key configured
-    if not ADMIN_API_KEY and _is_loopback(request):
-        return {"method": "loopback"}
-
-    # Fail-secure: reject all other requests
-    raise HTTPException(status_code=401, detail="Authentication required")
-
-
-def require_admin_or_loopback(
-    request: Request,
-    api_key: str = Security(_api_key_header),
-    session: str | None = Cookie(None, alias="utp_admin_session"),
-):
-    """Dependency for sensitive GET endpoints (stats, tasks, torrents list).
-
-    Same as require_admin but also allows unauthenticated loopback access
-    for local development convenience.
+    Accepted: valid ``X-API-Key``, or a valid session cookie. Forwarded
+    headers are never used for authentication. With no credentials
+    configured, access is denied unless ``DEV_ALLOW_LOOPBACK=true`` is
+    explicitly set and the connection really originates from loopback.
     """
     if _check_api_key(api_key):
         return {"method": "api_key"}
     if _check_session(session):
+        # Session-authenticated state changes must come from the same origin.
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            origin = request.headers.get("origin")
+            if origin and origin.rstrip("/") != str(request.base_url).rstrip("/"):
+                raise HTTPException(status_code=403, detail="Cross-origin request rejected")
         return {"method": "session"}
-    if _is_loopback(request):
+    if _dev_loopback_allowed(request):
         return {"method": "loopback"}
     raise HTTPException(status_code=401, detail="Authentication required")
+
+
+# Backwards-compatible dependency name; loopback access is no longer implicit.
+require_admin_or_loopback = require_admin
 
 
 # --- Web UI ---
@@ -269,7 +277,7 @@ async def index(request: Request):
 
 
 @app.get("/admin", response_class=HTMLResponse)
-async def admin(request: Request):
+async def admin(request: Request, _auth=Depends(require_admin)):
     """Admin panel: settings, monitoring, logs, task queue, cache management."""
     return templates.TemplateResponse(request, "admin.html", {})
 
@@ -281,35 +289,52 @@ async def login_page(request: Request):
 
 
 @app.post("/api/auth/login")
-async def api_login(request: Request, password: str = Query(None), api_key: str = Query(None)):
+async def api_login(request: Request):
     """Authenticate and create a session cookie for the admin panel.
 
-    Accepts either ADMIN_PASSWORD or ADMIN_API_KEY as the credential.
-    Returns a session cookie (HttpOnly, SameSite=Strict, Secure if HTTPS).
+    Credentials are accepted only in the JSON/form POST body — never in the
+    query string, where they would leak into logs and proxy history.
     """
-    credential = password or api_key
-    if not credential:
-        # Also accept JSON body
-        try:
-            body = await request.json()
+    client_host = request.client.host if request.client else "unknown"
+    now = time.time()
+    attempts = [t for t in _login_attempts.get(client_host, [])
+                if now - t < LOGIN_RATE_WINDOW]
+    if len(attempts) >= LOGIN_RATE_LIMIT:
+        raise HTTPException(status_code=429, detail="Too many login attempts")
+
+    credential = None
+    try:
+        body = await request.json()
+        if isinstance(body, dict):
             credential = body.get("password") or body.get("api_key")
-        except Exception:
-            pass
+    except Exception:
+        # The web form posts JSON (see templates/login.html); no multipart
+        # dependency is needed. An absent/invalid body is just a bad login.
+        credential = None
+    if not isinstance(credential, str) or not credential:
+        credential = None
 
     authenticated = False
-    if ADMIN_PASSWORD and credential and hmac.compare_digest(credential, ADMIN_PASSWORD):
-        authenticated = True
-    elif ADMIN_API_KEY and credential and hmac.compare_digest(credential, ADMIN_API_KEY):
-        authenticated = True
-    elif not ADMIN_API_KEY and not ADMIN_PASSWORD and _is_loopback(request):
-        # Local development: no credentials needed from loopback
+    if credential:
+        # Compare against both secrets in constant time regardless of which
+        # one matched, to avoid leaking configuration through timing.
+        password_ok = bool(ADMIN_PASSWORD) and hmac.compare_digest(
+            credential, ADMIN_PASSWORD
+        )
+        key_ok = bool(ADMIN_API_KEY) and hmac.compare_digest(
+            credential, ADMIN_API_KEY
+        )
+        authenticated = password_ok or key_ok
+    elif _dev_loopback_allowed(request):
         authenticated = True
 
     if not authenticated:
+        _login_attempts[client_host] = attempts + [now]
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
+    _login_attempts.pop(client_host, None)
     token = secrets.token_urlsafe(32)
-    _sessions[token] = time.time() + SESSION_LIFETIME
+    _sessions[token] = now + SESSION_LIFETIME
 
     secure = _is_https(request)
     response = JSONResponse({"success": True})
@@ -348,7 +373,7 @@ async def api_auth_status(
         return {"authenticated": True, "method": "api_key"}
     if _check_session(session):
         return {"authenticated": True, "method": "session"}
-    if not ADMIN_API_KEY and not ADMIN_PASSWORD and _is_loopback(request):
+    if _dev_loopback_allowed(request):
         return {"authenticated": True, "method": "loopback"}
     return {"authenticated": False}
 
@@ -542,7 +567,7 @@ async def api_torrent_detail(torrent_id: str):
 
 
 @app.get("/api/user")
-async def api_user():
+async def api_user(_auth=Depends(require_admin)):
     """JSON API: get utp.to user info."""
     return await utp.get_user()
 
@@ -794,7 +819,7 @@ async def api_integrations(_auth=Depends(require_admin_or_loopback)):
 
 
 @app.get("/api/integrations/radarr/movies")
-async def api_radarr_movies():
+async def api_radarr_movies(_auth=Depends(require_admin)):
     """List movies in Radarr."""
     if not integrations.radarr.enabled:
         return JSONResponse({"error": "Radarr not configured"}, status_code=503)
@@ -812,7 +837,7 @@ async def api_radarr_add(tmdb_id: int = Query(...), _admin=Depends(require_admin
 
 
 @app.get("/api/integrations/sonarr/series")
-async def api_sonarr_series():
+async def api_sonarr_series(_auth=Depends(require_admin)):
     """List series in Sonarr."""
     if not integrations.sonarr.enabled:
         return JSONResponse({"error": "Sonarr not configured"}, status_code=503)
@@ -830,7 +855,7 @@ async def api_sonarr_add(tvdb_id: int = Query(...), _admin=Depends(require_admin
 
 
 @app.get("/api/integrations/prowlarr/search")
-async def api_prowlarr_search(query: str = Query(...)):
+async def api_prowlarr_search(query: str = Query(...), _auth=Depends(require_admin)):
     """Search via Prowlarr."""
     if not integrations.prowlarr.enabled:
         return JSONResponse({"error": "Prowlarr not configured"}, status_code=503)
@@ -839,7 +864,7 @@ async def api_prowlarr_search(query: str = Query(...)):
 
 
 @app.get("/api/integrations/seerr/requests")
-async def api_seerr_requests():
+async def api_seerr_requests(_auth=Depends(require_admin)):
     """List requests in Seerr."""
     if not integrations.seerr.enabled:
         return JSONResponse({"error": "Seerr not configured"}, status_code=503)
@@ -848,7 +873,7 @@ async def api_seerr_requests():
 
 
 @app.get("/api/integrations/bazarr/missing")
-async def api_bazarr_missing():
+async def api_bazarr_missing(_auth=Depends(require_admin)):
     """List missing subtitles from Bazarr."""
     if not integrations.bazarr.enabled:
         return JSONResponse({"error": "Bazarr not configured"}, status_code=503)
@@ -918,7 +943,7 @@ async def api_task_toggle(
 # --- Image proxy ---
 
 @app.get("/img/proxy")
-async def img_proxy(url: str):
+async def img_proxy(url: str, _auth=Depends(require_admin)):
     """Proxy an image URL (avoids CORS and exposes cached images)."""
     result = await images.fetch_image(url)
     if result is None:
@@ -931,7 +956,7 @@ async def img_proxy(url: str):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "version": "2.0.1"}
+    return {"status": "ok", "version": "2.0.2"}
 
 
 @app.get("/api/stats")

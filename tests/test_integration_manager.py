@@ -274,15 +274,43 @@ class TestNtfyCheckStatus:
 
 
 class TestProwlarrIntegration:
-    async def test_check_status_success(self):
+    async def test_check_status_uses_v1_endpoint(self):
+        """Prowlarr exposes /api/v1/system/status, not the v3 *arr path."""
         p = ProwlarrIntegration("http://prowlarr:9696", "key")
         mock_resp = MagicMock()
         mock_resp.json.return_value = {"version": "1.10.0"}
         mock_resp.raise_for_status = MagicMock()
-        with patch.object(p._client, "get", new=AsyncMock(return_value=mock_resp)):
+        with patch.object(p._client, "get", new=AsyncMock(return_value=mock_resp)) as get:
             status = await p.check_status()
+        assert get.await_args.args[0] == "/api/v1/system/status"
         assert status.available is True
         assert status.version == "1.10.0"
+
+    async def test_check_status_unauthorized(self):
+        p = ProwlarrIntegration("http://prowlarr:9696", "key")
+        resp = MagicMock(status_code=401)
+        with patch.object(p._client, "get", new=AsyncMock(return_value=resp)):
+            status = await p.check_status()
+        assert status.available is False
+        assert "Unauthorized" in status.error
+
+    async def test_check_status_timeout(self):
+        p = ProwlarrIntegration("http://prowlarr:9696", "key")
+        with patch.object(
+            p._client, "get", new=AsyncMock(side_effect=httpx.TimeoutException("slow"))
+        ):
+            status = await p.check_status()
+        assert status.available is False
+        assert status.error is not None
+
+    async def test_check_status_invalid_json(self):
+        p = ProwlarrIntegration("http://prowlarr:9696", "key")
+        resp = MagicMock(status_code=200)
+        resp.json.side_effect = ValueError("not json")
+        resp.raise_for_status = MagicMock()
+        with patch.object(p._client, "get", new=AsyncMock(return_value=resp)):
+            status = await p.check_status()
+        assert status.available is False
 
     async def test_disabled_reports_unavailable(self):
         p = ProwlarrIntegration(None, None)

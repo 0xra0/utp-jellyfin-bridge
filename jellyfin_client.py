@@ -31,6 +31,8 @@ class MediaItem:
     genres: list[str] | None = None
     studios: list[str] | None = None
     people: list[dict] | None = None
+    # Raw MediaStreams from Jellyfin; used for reliable quality detection.
+    media_streams: list[dict] | None = None
 
 
 class JellyfinClient:
@@ -140,7 +142,7 @@ class JellyfinClient:
                     "StartIndex": start_index,
                     "Limit": page_size,
                     "IncludeItemTypes": target_type,
-                    "Fields": "ProviderIds,Overview,Path,Genres,Studios,People",
+                    "Fields": "ProviderIds,Overview,Path,Genres,Studios,People,MediaStreams",
                 }
                 resp = await self._client.get(
                     f"/Users/{self._user_id}/Items",
@@ -280,6 +282,7 @@ class JellyfinClient:
             genres=item.get("Genres", []),
             studios=[s.get("Name", "") for s in item.get("Studios", []) or []],
             people=people,
+            media_streams=item.get("MediaStreams"),
         )
 
     def stats(self) -> dict:

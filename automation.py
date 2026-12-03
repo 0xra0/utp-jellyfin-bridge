@@ -30,7 +30,7 @@ AUTO_4K_NOTIFY = os.getenv("AUTO_4K_NOTIFY", "false").lower() == "true"
 AUTO_UKRAINIAN_NOTIFY = os.getenv("AUTO_UKRAINIAN_NOTIFY", "false").lower() == "true"
 REFRESH_INTERVAL = int(os.getenv("REFRESH_INTERVAL", "1800"))  # 30 min
 
-# State persistence directory
+# Default state persistence directory (override per-instance via ``state_dir``).
 STATE_DIR = Path(os.getenv("STATE_DIR", "/data/utp-bridge-state"))
 STATE_FILE = STATE_DIR / "seen_releases.json"
 
@@ -45,39 +45,60 @@ class AutomationTasks:
         search_engine: TorrentSearch,
         qb: QBittorrentClient,
         integrations: IntegrationManager,
+        state_dir: str | Path | None = None,
     ):
         self.utp = utp
         self.jf = jf
         self.search = search_engine
         self.qb = qb
         self.integrations = integrations
+        # Resolve both paths together so they can never disagree.
+        self.state_dir = Path(state_dir) if state_dir is not None else STATE_DIR
+        self.state_file = self.state_dir / "seen_releases.json"
         # Track seen releases to detect new ones
         self._seen_releases: dict[str, set[str]] = {}  # tmdb_id -> set of torrent IDs
         self._load_state()
 
     def _load_state(self):
-        """Load seen releases state from disk."""
+        """Load seen releases state from disk; tolerate missing/corrupt files."""
+        if not self.state_file.exists():
+            return
         try:
-            if STATE_FILE.exists():
-                data = json.loads(STATE_FILE.read_text())
-                self._seen_releases = {
-                    k: set(v) for k, v in data.items()
-                }
-                logger.info("Loaded %d seen-release entries from %s",
-                            len(self._seen_releases), STATE_FILE)
+            data = json.loads(self.state_file.read_text())
+            if not isinstance(data, dict) or not all(
+                isinstance(k, str) and isinstance(v, list)
+                and all(isinstance(i, str) for i in v)
+                for k, v in data.items()
+            ):
+                raise ValueError("unexpected state structure")
+            self._seen_releases = {k: set(v) for k, v in data.items()}
+            logger.info("Loaded %d seen-release entries from %s",
+                        len(self._seen_releases), self.state_file)
         except Exception as e:
-            logger.warning("Failed to load release state: %s", e)
+            # Corrupted state must never break startup; quarantine it and start
+            # with empty state rather than silently carrying bad data.
+            logger.warning("Failed to load release state from %s: %s", self.state_file, e)
+            self._seen_releases = {}
+            try:
+                backup = self.state_file.with_suffix(
+                    f".corrupt-{datetime.now(timezone.utc):%Y%m%d%H%M%S}"
+                )
+                self.state_file.replace(backup)
+                logger.warning("Moved corrupted state to %s", backup)
+            except OSError as move_error:
+                logger.warning("Could not quarantine corrupted state: %s", move_error)
 
     def _save_state(self):
-        """Persist seen releases state to disk."""
+        """Persist state atomically (temp file + rename in the same directory)."""
         try:
-            STATE_DIR.mkdir(parents=True, exist_ok=True)
-            data = {
-                k: sorted(v) for k, v in self._seen_releases.items()
-            }
-            STATE_FILE.write_text(json.dumps(data))
-        except Exception as e:
-            logger.warning("Failed to save release state: %s", e)
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            data = {k: sorted(v) for k, v in self._seen_releases.items()}
+            tmp = self.state_dir / f".seen_releases.{os.getpid()}.tmp"
+            tmp.write_text(json.dumps(data))
+            tmp.replace(self.state_file)
+        except OSError as e:
+            # In-memory state remains usable; never crash a task over persistence.
+            logger.warning("Failed to save release state to %s: %s", self.state_file, e)
 
     async def refresh_library(self) -> TaskResult:
         """Refresh Jellyfin library cache and check for new items."""
@@ -167,7 +188,8 @@ class AutomationTasks:
             partial_failure = errors > 0 and errors < len(searchable)
             return TaskResult(
                 task_name="detect_new_releases",
-                success=errors == 0 or partial_failure,
+                # Any failed item means the task did not fully succeed.
+                success=errors == 0,
                 started_at=started,
                 finished_at=datetime.now(timezone.utc).isoformat(),
                 details={
@@ -250,7 +272,7 @@ class AutomationTasks:
             partial_failure = errors > 0 and errors < len(searchable[:50])
             return TaskResult(
                 task_name="check_library_quality",
-                success=errors == 0 or partial_failure,
+                success=errors == 0,
                 started_at=started,
                 finished_at=datetime.now(timezone.utc).isoformat(),
                 details={
@@ -318,62 +340,113 @@ class AutomationTasks:
     }
 
     def _infer_item_quality(self, item) -> dict:
-        """Infer the current quality of a library item from its name/path.
+        """Determine current quality from Jellyfin MediaStreams when available.
 
-        Jellyfin MediaItems don't carry parsed MediaInfo, so we extract
-        resolution and HDR hints from the file path/name which typically
-        contains release-name-style quality tags.
+        MediaStreams carry actual video dimensions and HDR metadata. Falling
+        back to name/path parsing is only for compatibility with older
+        Jellyfin responses; unknown characteristics stay explicitly unknown
+        so they can never produce a false-positive upgrade.
         """
-        import re
-        text = f"{item.name} {item.path or ''}"
-        text_lower = text.lower()
+        streams = getattr(item, "media_streams", None)
+        if isinstance(streams, list):
+            video = next(
+                (
+                    s for s in streams
+                    if isinstance(s, dict)
+                    and str(s.get("Type", "")).lower() == "video"
+                ),
+                None,
+            )
+            if video is not None:
+                return self._quality_from_stream(video)
 
-        # Resolution
+        # Fallback: infer from release-name tags in the item name/path.
+        text = f"{item.name} {item.path or ''}".lower()
         resolution = None
-        if "2160p" in text_lower or "4k" in text_lower or "uhd" in text_lower:
+        if "2160p" in text or "4k" in text or "uhd" in text:
             resolution = "2160p"
-        elif "1080p" in text_lower or "fhd" in text_lower:
+        elif "1080p" in text or "fhd" in text:
             resolution = "1080p"
-        elif "720p" in text_lower or "hd" in text_lower:
+        elif "720p" in text or "hd" in text:
             resolution = "720p"
-        elif "480p" in text_lower:
+        elif "480p" in text:
             resolution = "480p"
 
-        # HDR
-        hdr = "SDR"
-        if "hdr10+" in text_lower or "hdr10plus" in text_lower:
+        if "hdr10+" in text or "hdr10plus" in text:
             hdr = "HDR10+"
-        elif "dolby vision" in text_lower or "dovi" in text_lower or "dv " in text_lower:
+        elif "dolby vision" in text or "dovi" in text or "dv " in text:
             hdr = "Dolby Vision"
-        elif "hdr10" in text_lower:
+        elif "hdr10" in text:
             hdr = "HDR10"
-        elif "hdr" in text_lower:
+        elif "hdr" in text:
             hdr = "HDR"
+        else:
+            hdr = "unknown"
+
+        return {"resolution": resolution or "unknown", "hdr": hdr}
+
+    @staticmethod
+    def _quality_from_stream(video: dict) -> dict:
+        """Extract resolution and HDR from a Jellyfin video MediaStream."""
+        width = video.get("Width")
+        height = video.get("Height")
+        resolution = "unknown"
+        if isinstance(width, int) and isinstance(height, int) and height > 0:
+            if height >= 2160 or width >= 3840:
+                resolution = "2160p"
+            elif height >= 1080 or width >= 1920:
+                resolution = "1080p"
+            elif height >= 720 or width >= 1280:
+                resolution = "720p"
+            elif height >= 480:
+                resolution = "480p"
+
+        hdr = "SDR"
+        range_type = str(
+            video.get("VideoRangeType") or video.get("VideoRange") or ""
+        ).upper()
+        transfer = str(video.get("ColorTransfer") or "").lower()
+        if (
+            "DV" in range_type.split("|")
+            or video.get("DolbyVision") is True
+            or "dolby vision" in transfer
+        ):
+            hdr = "Dolby Vision"
+        elif "HDR10+" in range_type or "hdr10plus" in transfer:
+            hdr = "HDR10+"
+        elif "HDR10" in range_type or "smpte2084" in transfer or "hdr10" in transfer:
+            hdr = "HDR10"
+        elif "HLG" in range_type or "hlg" in transfer:
+            hdr = "HLG"
+        elif "HDR" in range_type or "hdr" in transfer:
+            hdr = "HDR"
+        elif not range_type and not transfer:
+            # No HDR information at all — never assume SDR.
+            hdr = "unknown"
 
         return {"resolution": resolution, "hdr": hdr}
 
     def _is_quality_upgrade(self, current: dict, best_analysis) -> bool:
         """Determine if the best available release is a meaningful upgrade.
 
-        An upgrade is when:
-        - The best release has higher resolution than current, OR
-        - Same resolution but current is SDR and best has HDR, OR
-        - The quality score difference is significant (>= 20 points)
+        Unknown current resolution/HDR is never treated as a baseline for an
+        upgrade — that avoids false notifications from incomplete metadata.
         """
         cur_res = current.get("resolution")
         best_res = best_analysis.resolution
-        cur_rank = self._RESOLUTION_RANK.get(cur_res, 0)
-        best_rank = self._RESOLUTION_RANK.get(best_res, 0)
+        if cur_res not in self._RESOLUTION_RANK or best_res not in self._RESOLUTION_RANK:
+            return False
 
-        # Resolution upgrade
+        cur_rank = self._RESOLUTION_RANK[cur_res]
+        best_rank = self._RESOLUTION_RANK[best_res]
         if best_rank > cur_rank:
             return True
 
-        # Same resolution, HDR upgrade
+        # Same resolution, HDR upgrade — only when current HDR is known SDR.
         if best_rank == cur_rank and best_rank > 0:
-            cur_hdr = current.get("hdr", "SDR")
-            best_hdr = best_analysis.hdr
-            if cur_hdr == "SDR" and best_hdr != "SDR":
+            if current.get("hdr") == "SDR" and best_analysis.hdr not in (
+                None, "", "SDR", "unknown",
+            ):
                 return True
 
         return False

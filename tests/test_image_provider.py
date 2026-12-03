@@ -12,12 +12,14 @@ from image_provider import (
 )
 
 
-class TestSSRFProtection:
-    @pytest.fixture
-    def provider(self):
-        with patch.dict("os.environ", {}, clear=False):
-            return ImageProvider()
+@pytest.fixture
+def provider():
+    with patch.dict("os.environ", {}, clear=False):
+        instance = ImageProvider()
+    yield instance
 
+
+class TestSSRFProtection:
     def test_allowed_tmdb_host(self, provider):
         assert provider._is_url_allowed(
             "https://image.tmdb.org/t/p/w500/abc.jpg"
@@ -72,106 +74,94 @@ class TestSSRFProtection:
         assert result is None
 
     async def test_fetch_allowed_url(self, provider):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.content = b"fake-image-data"
-        mock_resp.headers = {"content-type": "image/jpeg"}
-        mock_resp.raise_for_status = MagicMock()
-        with patch.object(provider._client, "get", new=AsyncMock(return_value=mock_resp)):
-            with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(return_value=True)):
-                result = await provider.fetch_image(
-                    "https://image.tmdb.org/t/p/w500/test.jpg"
-                )
+        async def fake_request(url, pinned_ip):
+            return 200, {"content-type": "image/jpeg"}, b"fake-image-data"
+
+        provider._request = fake_request
+        with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(return_value=["8.8.8.8"])):
+            result = await provider.fetch_image(
+                "https://image.tmdb.org/t/p/w500/test.jpg"
+            )
         assert result is not None
         data, ct = result
         assert data == b"fake-image-data"
         assert ct == "image/jpeg"
 
     async def test_fetch_rejects_non_image_content_type(self, provider):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.content = b"<html>secret</html>"
-        mock_resp.headers = {"content-type": "text/html"}
-        mock_resp.raise_for_status = MagicMock()
-        with patch.object(provider._client, "get", new=AsyncMock(return_value=mock_resp)):
-            with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(return_value=True)):
-                result = await provider.fetch_image(
-                    "https://image.tmdb.org/t/p/w500/test.jpg"
-                )
+        async def fake_request(url, pinned_ip):
+            return 200, {"content-type": "text/html"}, b"<html>secret</html>"
+
+        provider._request = fake_request
+        with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(return_value=["8.8.8.8"])):
+            result = await provider.fetch_image(
+                "https://image.tmdb.org/t/p/w500/test.jpg"
+            )
         assert result is None
 
     async def test_fetch_rejects_oversized_response(self, provider):
         """Responses exceeding the max size limit should be rejected."""
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.content = b"x" * (ImageProvider._MAX_RESPONSE_SIZE + 1)
-        mock_resp.headers = {
-            "content-type": "image/jpeg",
-            "content-length": str(ImageProvider._MAX_RESPONSE_SIZE + 1),
-        }
-        mock_resp.raise_for_status = MagicMock()
-        with patch.object(provider._client, "get", new=AsyncMock(return_value=mock_resp)):
-            with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(return_value=True)):
-                result = await provider.fetch_image(
-                    "https://image.tmdb.org/t/p/w500/big.jpg"
-                )
+        async def fake_request(url, pinned_ip):
+            return 200, {
+                "content-type": "image/jpeg",
+                "content-length": str(ImageProvider._MAX_RESPONSE_SIZE + 1),
+            }, b"x" * (ImageProvider._MAX_RESPONSE_SIZE + 1)
+
+        provider._request = fake_request
+        with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(return_value=["8.8.8.8"])):
+            result = await provider.fetch_image(
+                "https://image.tmdb.org/t/p/w500/big.jpg"
+            )
         assert result is None
 
     async def test_fetch_rejects_redirect_to_unauthorized(self, provider):
         """Redirects to unallowed hosts should be blocked."""
-        redirect_resp = MagicMock()
-        redirect_resp.status_code = 302
-        redirect_resp.headers = {"location": "http://evil.com/image.jpg"}
+        async def fake_request(url, pinned_ip):
+            return 302, {"location": "http://evil.com/image.jpg"}, b""
 
-        with patch.object(provider._client, "get", new=AsyncMock(return_value=redirect_resp)):
-            with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(return_value=True)):
-                result = await provider.fetch_image(
-                    "https://image.tmdb.org/t/p/w500/test.jpg"
-                )
+        provider._request = fake_request
+        with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(return_value=["8.8.8.8"])):
+            result = await provider.fetch_image(
+                "https://image.tmdb.org/t/p/w500/test.jpg"
+            )
         assert result is None
 
     async def test_fetch_follows_allowed_redirect(self, provider):
         """Redirects to allowed hosts should be followed."""
-        redirect_resp = MagicMock()
-        redirect_resp.status_code = 302
-        redirect_resp.headers = {"location": "https://img.utp.pm/redirected.png"}
+        responses = [
+            (302, {"location": "https://img.utp.pm/redirected.png"}, b""),
+            (200, {"content-type": "image/png"}, b"image-data"),
+        ]
 
-        final_resp = MagicMock()
-        final_resp.status_code = 200
-        final_resp.content = b"image-data"
-        final_resp.headers = {"content-type": "image/png"}
-        final_resp.raise_for_status = MagicMock()
+        async def fake_request(url, pinned_ip):
+            return responses.pop(0)
 
-        with patch.object(provider._client, "get", new=AsyncMock(
-            side_effect=[redirect_resp, final_resp]
-        )):
-            with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(return_value=True)):
-                result = await provider.fetch_image(
-                    "https://image.tmdb.org/t/p/w500/test.jpg"
-                )
+        provider._request = fake_request
+        with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(return_value=["8.8.8.8"])):
+            result = await provider.fetch_image(
+                "https://image.tmdb.org/t/p/w500/test.jpg"
+            )
         assert result is not None
         assert result[1] == "image/png"
 
     async def test_fetch_rejects_too_many_redirects(self, provider):
         """More than 5 redirects should be rejected."""
-        redirect_resp = MagicMock()
-        redirect_resp.status_code = 302
-        redirect_resp.headers = {"location": "https://image.tmdb.org/loop.jpg"}
+        async def fake_request(url, pinned_ip):
+            return 302, {"location": "https://image.tmdb.org/loop.jpg"}, b""
 
-        with patch.object(provider._client, "get", new=AsyncMock(return_value=redirect_resp)):
-            with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(return_value=True)):
-                result = await provider.fetch_image(
-                    "https://image.tmdb.org/t/p/w500/test.jpg"
-                )
+        provider._request = fake_request
+        with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(return_value=["8.8.8.8"])):
+            result = await provider.fetch_image(
+                "https://image.tmdb.org/t/p/w500/test.jpg"
+            )
         assert result is None
 
     async def test_dns_resolution_blocks_private_ip(self, provider):
-        """If DNS resolves to a private IP, the request should be blocked."""
+        """If DNS resolves to a private IP, no pinned IPs are returned."""
         with patch("socket.getaddrinfo", return_value=[
             (socket.AF_INET, None, None, None, ("127.0.0.1", 0))
         ]):
             result = await provider._resolve_and_validate_host("image.tmdb.org")
-        assert result is False
+        assert result == []
 
     async def test_dns_resolution_blocks_link_local(self, provider):
         """If DNS resolves to a link-local IP (metadata), block it."""
@@ -179,21 +169,21 @@ class TestSSRFProtection:
             (socket.AF_INET, None, None, None, ("169.254.169.254", 0))
         ]):
             result = await provider._resolve_and_validate_host("image.tmdb.org")
-        assert result is False
+        assert result == []
 
     async def test_dns_resolution_allows_public_ip(self, provider):
-        """Public IPs should pass DNS validation."""
+        """Public IPs should pass DNS validation and be pinned."""
         with patch("socket.getaddrinfo", return_value=[
             (socket.AF_INET, None, None, None, ("104.18.32.7", 0))
         ]):
             result = await provider._resolve_and_validate_host("image.tmdb.org")
-        assert result is True
+        assert result == ["104.18.32.7"]
 
     async def test_dns_resolution_failure_blocks(self, provider):
         """DNS resolution failure should block the request."""
         with patch("socket.getaddrinfo", side_effect=socket.gaierror("DNS failed")):
             result = await provider._resolve_and_validate_host("nonexistent.host")
-        assert result is False
+        assert result == []
 
     def test_custom_allowed_hosts(self):
         with patch.dict("os.environ", {"IMAGE_PROXY_ALLOWED_HOSTS": "custom.host,another.host"}):
@@ -211,6 +201,168 @@ class TestSSRFProtection:
     def test_follow_redirects_disabled(self, provider):
         """The HTTP client must have follow_redirects disabled."""
         assert provider._client.follow_redirects is False
+
+
+class TestPinnedConnection:
+    """The connection must use the validated IP, not a fresh DNS lookup."""
+
+    async def test_resolve_returns_pinned_ips(self, provider):
+        """Resolution returns the exact IPs that will be connected to."""
+        with patch("socket.getaddrinfo", return_value=[
+            (socket.AF_INET, None, None, None, ("104.18.32.7", 443)),
+        ]):
+            ips = await provider._resolve_and_validate_host("image.tmdb.org")
+        assert ips == ["104.18.32.7"]
+
+    async def test_multiple_dns_records_all_checked(self, provider):
+        """Any unsafe record in a DNS answer blocks the whole request."""
+        with patch("socket.getaddrinfo", return_value=[
+            (socket.AF_INET, None, None, None, ("104.18.32.7", 443)),
+            (socket.AF_INET, None, None, None, ("127.0.0.1", 443)),
+        ]):
+            result = await provider.fetch_image(
+                "https://image.tmdb.org/poster.jpg"
+            )
+        assert result is None
+
+    async def test_request_uses_pinned_ip(self, provider):
+        """The pinned IP and original hostname must reach the request seam."""
+        seen = {}
+
+        async def fake_request(url, pinned_ip):
+            seen["url"] = url
+            seen["pinned_ip"] = pinned_ip
+            return 200, {"content-type": "image/jpeg"}, b"img"
+
+        provider._request = fake_request
+        with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(
+            return_value=["93.184.216.34"]
+        )):
+            result = await provider.fetch_image("https://image.tmdb.org/p.jpg")
+        assert result is not None
+        assert seen["pinned_ip"] == "93.184.216.34"
+        assert seen["url"] == "https://image.tmdb.org/p.jpg"
+
+    async def test_dns_rebinding_between_check_and_use_blocked(self, provider):
+        """A changing DNS answer between resolve and request cannot redirect us."""
+        answers = [
+            ["93.184.216.34"],
+            ["127.0.0.1"],  # attacker rebinds after validation
+        ]
+        requested = []
+
+        async def fake_request(url, pinned_ip):
+            requested.append(pinned_ip)
+            return 200, {"content-type": "image/jpeg"}, b"img"
+
+        provider._request = fake_request
+        with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(
+            side_effect=answers
+        )):
+            await provider.fetch_image("https://image.tmdb.org/p.jpg")
+        assert requested == ["93.184.216.34"]
+
+    async def test_redirect_uses_new_pinned_ip(self, provider):
+        """Each redirect hop must be resolved and pinned independently."""
+        redirect = (302, {"location": "https://img.utp.to/next.png"}, b"")
+        seen = []
+
+        async def fake_request(url, pinned_ip):
+            seen.append((url, pinned_ip))
+            if url.startswith("https://image.tmdb.org"):
+                return redirect
+            return 200, {"content-type": "image/png"}, b"png"
+
+        provider._request = fake_request
+        with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(
+            side_effect=[["93.184.216.34"], ["8.8.8.8"]]
+        )):
+            result = await provider.fetch_image("https://image.tmdb.org/p.jpg")
+        assert result is not None
+        assert seen[1][1] == "8.8.8.8"
+
+
+class TestResponseLimits:
+    """Streaming size/content validation before buffering."""
+
+    async def test_malformed_content_length_does_not_crash(self, provider):
+        async def fake_request(url, pinned_ip):
+            return 200, {
+                "content-type": "image/jpeg",
+                "content-length": "not-a-number",
+            }, b"img"
+
+        provider._request = fake_request
+        with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(
+            return_value=["8.8.8.8"]
+        )):
+            result = await provider.fetch_image("https://image.tmdb.org/p.jpg")
+        assert result is not None
+        assert result[0] == b"img"
+
+    async def test_stream_stops_at_size_limit(self, provider):
+        chunks_read = []
+
+        async def stream():
+            for _ in range(20):
+                chunks_read.append(1)
+                yield b"x" * (1024 * 1024)
+
+        async def fake_request(url, pinned_ip):
+            return 200, {"content-type": "image/jpeg"}, stream()
+
+        provider._request = fake_request
+        with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(
+            return_value=["8.8.8.8"]
+        )):
+            result = await provider.fetch_image("https://image.tmdb.org/big.jpg")
+        assert result is None
+        assert len(chunks_read) <= 11  # stops shortly after the 10 MiB cap
+
+    async def test_timeout_returns_none(self, provider):
+        import httpx as _httpx
+
+        async def fake_request(url, pinned_ip):
+            raise _httpx.TimeoutException("timed out")
+
+        provider._request = fake_request
+        with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(
+            return_value=["8.8.8.8"]
+        )):
+            result = await provider.fetch_image("https://image.tmdb.org/slow.jpg")
+        assert result is None
+
+    async def test_cache_hit_avoids_request(self, provider):
+        calls = []
+
+        async def fake_request(url, pinned_ip):
+            calls.append(url)
+            return 200, {"content-type": "image/jpeg"}, b"img"
+
+        provider._request = fake_request
+        provider.cache = MagicMock()
+        provider.cache.get = MagicMock(return_value=(b"cached", "image/jpeg"))
+        with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(
+            return_value=["8.8.8.8"]
+        )):
+            result = await provider.fetch_image("https://image.tmdb.org/p.jpg")
+        assert result == (b"cached", "image/jpeg")
+        assert calls == []
+
+    async def test_cache_miss_stores_result(self, provider):
+        provider.cache = MagicMock()
+        provider.cache.get = MagicMock(return_value=None)
+
+        async def fake_request(url, pinned_ip):
+            return 200, {"content-type": "image/jpeg"}, b"img"
+
+        provider._request = fake_request
+        with patch.object(provider, "_resolve_and_validate_host", new=AsyncMock(
+            return_value=["8.8.8.8"]
+        )):
+            result = await provider.fetch_image("https://image.tmdb.org/p.jpg")
+        assert result == (b"img", "image/jpeg")
+        provider.cache.set.assert_called_once()
 
 
 class TestTMDBPosterUpgrade:

@@ -54,4 +54,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 USER appuser
 
 ENTRYPOINT ["tini", "--"]
-CMD ["sh", "-c", "uvicorn server:app --host ${BRIDGE_HOST} --port ${BRIDGE_PORT} --timeout-graceful-shutdown 10"]
+# exec replaces the shell so SIGTERM reaches uvicorn directly (graceful shutdown)
+CMD ["sh", "-c", "exec uvicorn server:app --host ${BRIDGE_HOST} --port ${BRIDGE_PORT} --timeout-graceful-shutdown 10"]

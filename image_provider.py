@@ -13,6 +13,7 @@ import logging
 import re
 import socket
 import httpx
+import httpcore
 from dataclasses import dataclass
 from typing import Any
 
@@ -132,6 +133,37 @@ def get_torrent_images(torrent) -> dict[str, list[TorrentImage]]:
                 result["screenshots"].append(img)
 
     return result
+
+
+class _PinnedIPBackend:
+    """httpcore network backend that dials a pre-validated IP address.
+
+    ``connect_tcp`` ignores the hostname supplied by httpcore and connects to
+    ``pinned_ip`` instead. The origin (and therefore TLS SNI and certificate
+    hostname verification) remains the original hostname.
+    """
+
+    def __init__(self, pinned_ip: str, delegate=None):
+        self.pinned_ip = pinned_ip
+        self._delegate = delegate or httpcore.AnyIOBackend()
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None,
+                          socket_options=None):
+        return await self._delegate.connect_tcp(
+            host=self.pinned_ip,
+            port=port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        return await self._delegate.connect_unix_socket(
+            path=path, timeout=timeout, socket_options=socket_options
+        )
+
+    async def sleep(self, seconds):
+        return await self._delegate.sleep(seconds)
 
 
 class ImageProvider:
@@ -257,45 +289,78 @@ class ImageProvider:
         """Validate a redirect destination URL."""
         return self._is_url_allowed(location)
 
-    async def _resolve_and_validate_host(self, host: str) -> bool:
-        """Resolve hostname and validate all resolved IPs.
+    async def _resolve_and_validate_host(self, host: str) -> list[str]:
+        """Resolve hostname and return all validated IPs (or [] if unsafe).
 
-        Prevents DNS rebinding: if any resolved IP is private/loopback/
-        link-local, the request is blocked.
+        Every DNS record must be safe: a single private/loopback answer blocks
+        the request. The returned IPs are the exact ones the connection will
+        use, so DNS cannot be re-resolved between check and use.
         """
         try:
             infos = socket.getaddrinfo(host, None)
         except socket.gaierror:
             logger.warning("Image proxy: DNS resolution failed for %s", host)
-            return False
+            return []
 
+        ips: list[str] = []
         for family, _, _, _, sockaddr in infos:
-            ip_str = sockaddr[0]
+            ip_str = str(sockaddr[0])
             if self._is_ip_private_or_unsafe(ip_str):
                 logger.warning(
                     "Image proxy: resolved host %s to unsafe IP %s", host, ip_str
                 )
-                return False
-        return True
+                return []
+            if ip_str not in ips:
+                ips.append(ip_str)
+        return ips
+
+    async def _request(self, url: str, pinned_ip: str):
+        """Perform a request connected to ``pinned_ip`` with original TLS SNI.
+
+        Returns ``(status, headers_dict, body_or_stream)``. Streaming bodies
+        are consumed with a hard size cap in ``fetch_image``.
+        """
+        parsed = httpx.URL(url)
+        host = parsed.host
+        scheme = parsed.scheme
+        port = parsed.port or (443 if scheme == "https" else 80)
+        origin = (scheme.encode(), host.encode(), port)
+        connection = httpcore.AsyncHTTPConnection(
+            origin=origin,
+            network_backend=_PinnedIPBackend(pinned_ip),
+            retries=0,
+        )
+        path = parsed.raw_path.decode("ascii")
+        response = await connection.request(
+            "GET", path, headers={"Host": host, "User-Agent": "UTP-Jellyfin-Bridge/2.0"},
+            extensions={"timeout": {
+                "connect": 5.0, "read": self._timeout,
+                "write": 5.0, "pool": 5.0,
+            }},
+        )
+        headers = {
+            k.decode("latin-1").lower(): v.decode("latin-1")
+            for k, v in response.headers
+        }
+        return response.status, headers, response.stream
+
+    async def _pinned_ips(self, host: str, url: str) -> list[str]:
+        """Resolve a hostname, or return the literal IP for an IP-literal URL."""
+        try:
+            ipaddress.ip_address(host)
+            return [host]
+        except ValueError:
+            return await self._resolve_and_validate_host(host)
 
     async def fetch_image(self, url: str) -> tuple[bytes, str] | None:
         """Fetch image bytes. Returns (data, content_type) or None.
 
-        Validates the URL against the SSRF allowlist, resolves DNS to
-        check for private IPs, handles redirects manually, enforces
-        size limits and content-type validation.
+        Every hop is pinned to previously validated IPs (no TOCTOU DNS
+        rebinding), redirects are validated, and the body is streamed with a
+        hard 10 MiB cap.
         """
         if not self._is_url_allowed(url):
             return None
-
-        # DNS validation for hostnames (not IP literals)
-        parsed = httpx.URL(url)
-        host = parsed.host.lower()
-        try:
-            ipaddress.ip_address(host)
-        except ValueError:
-            if not await self._resolve_and_validate_host(host):
-                return None
 
         cache_key = f"img:{url}"
         if self.cache:
@@ -306,66 +371,84 @@ class ImageProvider:
         current_url = url
         max_redirects = 5
 
-        try:
-            for _ in range(max_redirects + 1):
-                resp = await self._client.get(current_url)
+        for hop in range(max_redirects + 1):
+            try:
+                parsed = httpx.URL(current_url)
+                pinned_ips = await self._pinned_ips(parsed.host, current_url)
+                if not pinned_ips:
+                    return None
 
-                # Handle redirects manually
-                if resp.status_code in (301, 302, 303, 307, 308):
-                    location = resp.headers.get("location", "")
+                # The first validated IP is the one we connect to. Working
+                # through the rest on failure would add retry complexity; a
+                # single validated IP is sufficient for image fetching.
+                status, headers, body = await self._request(current_url, pinned_ips[0])
+
+                if status in (301, 302, 303, 307, 308):
+                    if hop == max_redirects:
+                        logger.warning("Image proxy: too many redirects for %s", url)
+                        return None
+                    location = headers.get("location", "")
                     if not location:
                         return None
-                    # Resolve relative redirects
                     redirect_url = str(httpx.URL(current_url).join(location))
                     if not self._is_redirect_allowed(redirect_url):
                         logger.warning(
                             "Image proxy rejected redirect to: %s", redirect_url
                         )
                         return None
-                    # DNS validation for redirect host
-                    redirect_host = httpx.URL(redirect_url).host.lower()
-                    try:
-                        ipaddress.ip_address(redirect_host)
-                    except ValueError:
-                        if not await self._resolve_and_validate_host(redirect_host):
-                            return None
                     current_url = redirect_url
                     continue
 
-                resp.raise_for_status()
+                if status < 200 or status >= 300:
+                    return None
 
-                # Check content-type before reading body
-                ct = resp.headers.get("content-type", "").split(";")[0].strip()
+                ct = headers.get("content-type", "").split(";")[0].strip()
                 if ct not in self._ALLOWED_CONTENT_TYPES:
                     logger.warning(
                         "Image proxy rejected content-type %s for %s", ct, url
                     )
                     return None
 
-                # Check content-length against max size
-                content_length = resp.headers.get("content-length")
-                if content_length and int(content_length) > self._MAX_RESPONSE_SIZE:
+                # Malformed/missing Content-Length is safe to ignore: the
+                # streaming cap below is authoritative.
+                content_length = headers.get("content-length")
+                if content_length and content_length.isdigit() \
+                        and int(content_length) > self._MAX_RESPONSE_SIZE:
                     logger.warning(
                         "Image proxy rejected oversized response (%s bytes) for %s",
                         content_length, url,
                     )
                     return None
 
-                # Read body with size limit
-                data = resp.content
+                # Stream and stop immediately when over the limit.
+                collected: list[bytes] = []
+                total = 0
+                if isinstance(body, bytes):
+                    collected, total = [body], len(body)
+                else:
+                    async for chunk in body:
+                        total += len(chunk)
+                        if total > self._MAX_RESPONSE_SIZE:
+                            logger.warning(
+                                "Image proxy rejected oversized body for %s", url
+                            )
+                            aclose = getattr(body, "aclose", None)
+                            if aclose:
+                                await aclose()
+                            return None
+                        collected.append(bytes(chunk))
+                data = b"".join(collected)
                 if len(data) > self._MAX_RESPONSE_SIZE:
-                    logger.warning(
-                        "Image proxy rejected oversized body (%d bytes) for %s",
-                        len(data), url,
-                    )
                     return None
 
                 if self.cache:
                     self.cache.set(cache_key, (data, ct), "image")
                 return data, ct
+            except (httpx.HTTPError, httpcore.NetworkError,
+                    httpcore.ProtocolError, httpcore.TimeoutException,
+                    OSError, ValueError) as e:
+                logger.warning("Failed to fetch image %s: %s", url, e)
+                return None
 
-            logger.warning("Image proxy: too many redirects for %s", url)
-            return None
-        except httpx.HTTPError as e:
-            logger.warning("Failed to fetch image %s: %s", url, e)
-            return None
+        logger.warning("Image proxy: too many redirects for %s", url)
+        return None

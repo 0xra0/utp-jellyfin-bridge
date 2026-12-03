@@ -164,6 +164,41 @@ class ProwlarrIntegration(BaseIntegration):
         result = await self._get("/api/v1/search", params)
         return result or []
 
+    async def check_status(self) -> ServiceStatus:
+        """Prowlarr uses /api/v1/system/status (not the v3 *arr path)."""
+        if not self.enabled:
+            return ServiceStatus(name=self.name, available=False)
+        try:
+            resp = await self._client.get("/api/v1/system/status")
+            if resp.status_code in (401, 403):
+                return ServiceStatus(
+                    name=self.name, available=False, url=self.url,
+                    error="Unauthorized — check API key",
+                )
+            resp.raise_for_status()
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise ValueError("invalid status response")
+            return ServiceStatus(
+                name=self.name, available=True, url=self.url,
+                version=data.get("version"),
+            )
+        except httpx.TimeoutException:
+            return ServiceStatus(
+                name=self.name, available=False, url=self.url, error="Timeout",
+            )
+        except httpx.HTTPError as e:
+            logger.warning("Prowlarr status check failed: %s", e)
+            return ServiceStatus(
+                name=self.name, available=False, url=self.url, error=str(e),
+            )
+        except (ValueError, TypeError) as e:
+            logger.warning("Prowlarr status returned invalid data: %s", e)
+            return ServiceStatus(
+                name=self.name, available=False, url=self.url,
+                error="Invalid response",
+            )
+
 
 class SeerrIntegration(BaseIntegration):
     """Seerr request management integration.

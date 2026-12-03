@@ -15,11 +15,13 @@ def app_client():
     original_admin_key = server.ADMIN_API_KEY
     original_admin_pass = server.ADMIN_PASSWORD
     original_sessions = server._sessions.copy()
+    original_attempts = server._login_attempts.copy()
 
     # Set a known admin key
     server.ADMIN_API_KEY = "test-secret-key"
     server.ADMIN_PASSWORD = ""
     server._sessions.clear()
+    server._login_attempts.clear()
 
     # Mock the globals that lifespan would set
     server.utp = MagicMock()
@@ -48,9 +50,11 @@ def app_client():
 
     # Restore
     server.ADMIN_API_KEY = original_admin_key
-    server.ADMIN_API_KEY = original_admin_pass
+    server.ADMIN_PASSWORD = original_admin_pass
     server._sessions.clear()
     server._sessions.update(original_sessions)
+    server._login_attempts.clear()
+    server._login_attempts.update(original_attempts)
 
 
 class TestAuthentication:
@@ -285,16 +289,38 @@ class TestFailSecure:
             server.ADMIN_API_KEY = original_key
             server.ADMIN_PASSWORD = original_pass
 
-    def test_loopback_allowed_without_key(self):
-        """Without ADMIN_API_KEY, loopback requests should be allowed."""
+    def test_loopback_without_key_rejected_by_default(self):
+        """Implicit loopback access must be disabled by default (fail secure)."""
         import server
         original_key = server.ADMIN_API_KEY
         original_pass = server.ADMIN_PASSWORD
+        original_dev = server.DEV_ALLOW_LOOPBACK
         server.ADMIN_API_KEY = ""
         server.ADMIN_PASSWORD = ""
+        server.DEV_ALLOW_LOOPBACK = False
         server._sessions.clear()
 
-        # Mock globals
+        try:
+            client = TestClient(server.app, raise_server_exceptions=False)
+            with patch.object(server, "_is_loopback", return_value=True):
+                resp = client.get("/api/stats")
+            assert resp.status_code == 401
+        finally:
+            server.ADMIN_API_KEY = original_key
+            server.ADMIN_PASSWORD = original_pass
+            server.DEV_ALLOW_LOOPBACK = original_dev
+
+    def test_explicit_dev_loopback_allowed(self):
+        """Opt-in dev mode still allows local access when no credentials exist."""
+        import server
+        original_key = server.ADMIN_API_KEY
+        original_pass = server.ADMIN_PASSWORD
+        original_dev = server.DEV_ALLOW_LOOPBACK
+        server.ADMIN_API_KEY = ""
+        server.ADMIN_PASSWORD = ""
+        server.DEV_ALLOW_LOOPBACK = True
+        server._sessions.clear()
+
         server.utp = MagicMock()
         server.utp.stats = MagicMock(return_value={"request_count": 0, "error_count": 0, "last_request_at": None})
         server.jf = MagicMock()
@@ -308,10 +334,139 @@ class TestFailSecure:
 
         try:
             client = TestClient(server.app, raise_server_exceptions=False)
-            # TestClient uses "testclient" as host, so patch _is_loopback
             with patch.object(server, "_is_loopback", return_value=True):
                 resp = client.get("/api/stats")
             assert resp.status_code == 200
         finally:
             server.ADMIN_API_KEY = original_key
             server.ADMIN_PASSWORD = original_pass
+            server.DEV_ALLOW_LOOPBACK = original_dev
+
+
+class TestReverseProxyAndSensitiveEndpoints:
+    """Forwarded headers must never create an authentication bypass."""
+
+    @pytest.mark.parametrize("path", [
+        "/api/user",
+        "/api/integrations/radarr/movies",
+        "/api/integrations/sonarr/series",
+        "/api/integrations/prowlarr/search?query=test",
+        "/api/integrations/seerr/requests",
+        "/api/integrations/bazarr/missing",
+        "/api/qbittorrent/torrents",
+        "/api/stats",
+        "/api/tasks",
+        "/admin",
+    ])
+    def test_sensitive_endpoints_require_auth(self, app_client, path):
+        client, _ = app_client
+        resp = client.get(path)
+        assert resp.status_code == 401, path
+
+    def test_forwarded_for_does_not_bypass_auth(self, app_client):
+        """A local reverse proxy must not make remote users appear trusted."""
+        client, server = app_client
+        original_key = server.ADMIN_API_KEY
+        server.ADMIN_API_KEY = ""
+        try:
+            # Simulate the proxy's connection coming from loopback, but the
+            # real client sending spoofed forwarded headers.
+            with patch.object(server, "_is_loopback", return_value=True):
+                resp = client.get(
+                    "/api/stats",
+                    headers={
+                        "X-Forwarded-For": "127.0.0.1",
+                        "X-Real-IP": "127.0.0.1",
+                        "X-Forwarded-Proto": "https",
+                    },
+                )
+            assert resp.status_code == 401
+        finally:
+            server.ADMIN_API_KEY = original_key
+
+    def test_forwarded_proto_not_used_for_cookie_secure_without_trusted_proxy(self, app_client):
+        """Arbitrary X-Forwarded-Proto must not toggle Secure on cookies."""
+        client, server = app_client
+        original_key = server.ADMIN_API_KEY
+        try:
+            resp = client.post(
+                "/api/auth/login",
+                json={"password": "test-secret-key"},
+                headers={"X-Forwarded-Proto": "https"},
+            )
+            assert resp.status_code == 200
+            assert "Secure" not in resp.headers.get("set-cookie", "")
+        finally:
+            server.ADMIN_API_KEY = original_key
+
+    def test_trusted_proxy_proto_enables_secure_cookie(self, app_client):
+        """Explicitly configured trusted proxies may supply forwarded proto."""
+        client, server = app_client
+        original_proxies = server.TRUSTED_PROXY_HOSTS
+        server.TRUSTED_PROXY_HOSTS = {"testclient"}
+        try:
+            resp = client.post(
+                "/api/auth/login",
+                json={"password": "test-secret-key"},
+                headers={"X-Forwarded-Proto": "https"},
+            )
+            assert resp.status_code == 200
+            assert "Secure" in resp.headers.get("set-cookie", "")
+        finally:
+            server.TRUSTED_PROXY_HOSTS = original_proxies
+
+
+class TestLoginHardening:
+    """Credentials in query strings, rate limits and CSRF."""
+
+    def test_password_in_query_string_rejected(self, app_client):
+        client, _ = app_client
+        resp = client.post("/api/auth/login?password=test-secret-key")
+        assert resp.status_code == 401
+
+    def test_api_key_in_query_string_rejected(self, app_client):
+        client, _ = app_client
+        resp = client.post("/api/auth/login?api_key=test-secret-key")
+        assert resp.status_code == 401
+
+    def test_login_without_body_is_not_server_error(self, app_client):
+        """A body-less login must be a clean 401, never a 500."""
+        client, _ = app_client
+        resp = client.post("/api/auth/login")
+        assert resp.status_code == 401
+
+    def test_login_rate_limit(self, app_client):
+        client, server = app_client
+        original_limit = server.LOGIN_RATE_LIMIT
+        server.LOGIN_RATE_LIMIT = 3
+        try:
+            for _ in range(3):
+                assert client.post(
+                    "/api/auth/login", json={"password": "wrong"}
+                ).status_code == 401
+            locked = client.post(
+                "/api/auth/login", json={"password": "test-secret-key"}
+            )
+            assert locked.status_code == 429
+        finally:
+            server.LOGIN_RATE_LIMIT = original_limit
+
+    def test_cross_origin_session_post_rejected(self, app_client):
+        client, _ = app_client
+        login = client.post("/api/auth/login", json={"password": "test-secret-key"})
+        assert login.status_code == 200
+        resp = client.post(
+            "/api/cache/clear",
+            headers={"Origin": "https://evil.example"},
+        )
+        assert resp.status_code == 403
+
+    def test_same_origin_session_post_allowed(self, app_client):
+        client, _ = app_client
+        login = client.post("/api/auth/login", json={"password": "test-secret-key"})
+        assert login.status_code == 200
+        resp = client.post(
+            "/api/cache/clear",
+            headers={"Origin": "http://testserver"},
+        )
+        assert resp.status_code == 200
